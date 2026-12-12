@@ -44,8 +44,9 @@ public:
   int read(uint8_t* buf, size_t cap, int timeoutMs = -1); // >0 bytes, 0 end of stream, -1 error, -2 timeout
   bool readFull(void* buf, size_t n, int timeoutMs);
   bool write(const void* p, size_t n);
-  void finish(); // graceful end of our sending direction
-  void abort();  // both directions
+  void finish();        // graceful end of our sending direction
+  void stopReceiving(); // we want no more data; the peer then ends its sending direction
+  void abort();         // both directions
 
 private:
   Stream() = default;

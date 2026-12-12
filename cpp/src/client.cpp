@@ -6,6 +6,25 @@
 
 namespace p2px {
 
+namespace {
+
+// Reads a short reply up to the end of the stream. A stream that does not
+// end in time is aborted, so it does not stay open.
+bool readReply(Stream& st, std::string& body, int timeoutMs) {
+  char buf[4096];
+  for (;;) {
+    int n = st.read((uint8_t*)buf, sizeof buf, timeoutMs);
+    if (n == 0) return true;
+    if (n < 0) {
+      st.abort();
+      return false;
+    }
+    body.append(buf, n);
+  }
+}
+
+} // namespace
+
 Client::~Client() { stop(); }
 
 bool Client::start(const std::string& key, uint16_t socksPort, Cc cc, std::string& err) {
@@ -56,9 +75,13 @@ void Client::setCc(Cc cc) {
 }
 
 // Every 2 seconds: sample what we send, and swap link stats with the exit
-// node. The exchange's round trip is our latency sample for jitter.
+// node. The exchange's round trip is our latency sample for jitter. It is
+// also a health check: a connection that is up but answers nothing carries
+// no traffic either, so after a few misses in a row we reconnect.
 void Client::statsLoop() {
+  constexpr int kMaxMisses = 3;
   std::shared_ptr<Connection> last;
+  int misses = 0; // exchanges in a row on this connection that got no answer
   while (!stopping_) {
     for (int i = 0; i < 20 && !stopping_; i++) Sleep(100);
     std::shared_ptr<Connection> c;
@@ -71,6 +94,7 @@ void Client::statsLoop() {
       meter_.clear();
       peerLoss_ = -1;
       last = c;
+      misses = 0;
     }
     auto s = c->stats();
     meter_.addCounters(s.SendTotalPackets, lostPackets(s.SendSuspectedLostPackets, s.SendSpuriousLostPackets));
@@ -86,12 +110,20 @@ void Client::statsLoop() {
     QueryPerformanceCounter(&t1);
     double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
     // Any answer, even "unknown request" from an older exit node, took one round trip.
-    if (st || err.rfind("exit node: ", 0) == 0) meter_.addRtt(ms);
+    if (st || err.rfind("exit node: ", 0) == 0) {
+      meter_.addRtt(ms);
+      misses = 0;
+    } else if (!c->closed() && ++misses >= kMaxMisses) {
+      logf("tunnel stalled: the exit node did not answer %d requests in a row; reconnecting", misses);
+      misses = 0;
+      c->shutdown(); // maintain() reconnects
+    }
     if (!st) continue;
+    // We send nothing more. Without this the stream would stay open, and
+    // after about 4 hours of these the connection could open no new streams.
+    st->finish();
     std::string body;
-    char buf[1024];
-    int n;
-    while ((n = st->read((uint8_t*)buf, sizeof buf, 5000)) > 0) body.append(buf, n);
+    if (!readReply(*st, body, 5000)) continue;
     try {
       auto r = json::parse(body);
       auto it = r.find("loss");
@@ -290,9 +322,8 @@ void Client::fetchNodeInfo() {
   std::string err, body;
   auto st = open(kInfo, "", 10000, err);
   if (!st) return;
-  char buf[4096];
-  int n;
-  while ((n = st->read((uint8_t*)buf, sizeof buf, 10000)) > 0) body.append(buf, n);
+  st->finish();
+  if (!readReply(*st, body, 10000)) return;
   try {
     std::string v = json::parse(body).value("version", "");
     std::lock_guard lk(mu_);
@@ -310,6 +341,7 @@ bool Client::fetch(const std::string& url, std::string& body, std::string& err) 
   // The exit node downloads the whole file before answering.
   auto st = open(kFetch, url, 120000, err);
   if (!st) return false;
+  st->finish();
   body.clear();
   std::vector<uint8_t> buf(256 << 10);
   for (;;) {

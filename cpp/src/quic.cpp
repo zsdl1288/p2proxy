@@ -280,6 +280,10 @@ bool Stream::write(const void* data, size_t n) {
 
 void Stream::finish() { MsQuic->StreamShutdown(h_, QUIC_STREAM_SHUTDOWN_FLAG_GRACEFUL, 0); }
 
+// Sends STOP_SENDING; the peer's msquic answers it by resetting its sending
+// direction, which also ends a stream that the peer itself never finishes.
+void Stream::stopReceiving() { MsQuic->StreamShutdown(h_, QUIC_STREAM_SHUTDOWN_FLAG_ABORT_RECEIVE, 0); }
+
 void Stream::abort() { MsQuic->StreamShutdown(h_, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0); }
 
 // ---- Connection ----

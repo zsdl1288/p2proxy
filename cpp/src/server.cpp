@@ -216,6 +216,12 @@ void Server::serveStream(std::shared_ptr<Session> sess, std::weak_ptr<Client> wc
     st->abort();
     return;
   }
+  // Only these requests carry data after the header. For the others, stop
+  // receiving now, so the stream is freed once we answer even if the client
+  // never ends its side. Clients v2.2.0 to v2.2.3 never did for the link
+  // stats they ask for every 2 s; each such stream stayed open, and after
+  // about 4 hours the connection had no streams left and carried nothing.
+  if (kind != kTcp && kind != kUdp && kind != kSpeedUp) st->stopReceiving();
   if (kind == kHello) {
     std::string token = target.substr(0, target.find('\n'));
     if (token.empty() || token != sess->token) {
