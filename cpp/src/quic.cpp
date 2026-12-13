@@ -19,6 +19,17 @@ constexpr size_t kRxHigh = 8 << 20, kRxLow = 2 << 20; // receive buffer high/low
 constexpr size_t kTxLimit = 4 << 20;                  // unacknowledged sends per stream
 constexpr size_t kSendChunk = 256 << 10;
 
+// msquic sends stream data first come, first served unless told otherwise:
+// a stream with data queued (a download keeps up to kTxLimit there) goes out
+// in full before the next stream gets a packet. On a slow line that held up
+// every new request, even its 2-byte answer, longer than the opener waits:
+// the tunnel was up and the download kept going, yet nothing new would open.
+// Round robin gives every stream with data a few packets in turn.
+void sendRoundRobin(HQUIC conn) {
+  QUIC_STREAM_SCHEDULING_SCHEME rr = QUIC_STREAM_SCHEDULING_SCHEME_ROUND_ROBIN;
+  MsQuic->SetParam(conn, QUIC_PARAM_CONN_STREAM_SCHEDULING_SCHEME, sizeof rr, &rr);
+}
+
 QUIC_SETTINGS baseSettings(Cc cc) {
   QUIC_SETTINGS s{};
   s.IdleTimeoutMs = 20000;
@@ -308,6 +319,7 @@ std::shared_ptr<Connection> Connection::connect(const sockaddr_in& local, const 
   ra.Ipv4 = remote;
   MsQuic->SetParam(c->h_, QUIC_PARAM_CONN_LOCAL_ADDRESS, sizeof la, &la);
   MsQuic->SetParam(c->h_, QUIC_PARAM_CONN_REMOTE_ADDRESS, sizeof ra, &ra);
+  sendRoundRobin(c->h_);
   c->self_ = c;
   if (QUIC_STATUS st = MsQuic->ConnectionStart(c->h_, Quic::clientCfg[(int)cc], QUIC_ADDRESS_FAMILY_INET, "p2proxy",
                                                ntohs(remote.sin_port));
@@ -342,6 +354,7 @@ std::shared_ptr<Connection> Connection::adopt(HQUIC h, HQUIC cfg, const sockaddr
     c->self_.reset();
     return nullptr;
   }
+  sendRoundRobin(h);
   return c;
 }
 
