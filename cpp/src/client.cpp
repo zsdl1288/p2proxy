@@ -1,6 +1,7 @@
 #include "client.h"
 
 #include <cmath>
+#include <deque>
 
 #include "stun.h"
 
@@ -75,13 +76,23 @@ void Client::setCc(Cc cc) {
 }
 
 // Every 2 seconds: sample what we send, and swap link stats with the exit
-// node. The exchange's round trip is our latency sample for jitter. It is
-// also a health check: a connection that is up but answers nothing carries
-// no traffic either, so after a few misses in a row we reconnect.
+// node. The exchange's round trip is our latency sample for jitter.
+//
+// It is also a health check. A connection that is up but neither answers nor
+// delivers anything is stuck, and only reconnecting gets traffic going again.
+// A busy tunnel on a lossy path can also leave these small requests
+// unanswered for a while, typically right after a reconnect, when every
+// waiting application rushes in at once; but data keeps arriving, and
+// reconnecting would only drop every connection and start over. (v2.2.4
+// reconnected after 3 misses, about 20 s, and on a lossy line kept doing so.)
 void Client::statsLoop() {
-  constexpr int kMaxMisses = 3;
+  constexpr uint64_t kStallMs = 30000;       // no answer for this long,
+  constexpr uint64_t kStallBytes = 64 << 10; // while less stream data than this arrives
   std::shared_ptr<Connection> last;
-  int misses = 0; // exchanges in a row on this connection that got no answer
+  // (time, stream bytes received so far) at each unanswered exchange in a row.
+  // Stream data only: acknowledgements and other upkeep keep arriving (about
+  // 150 KB per 30 s in a test) even when no stream moves.
+  std::deque<std::pair<uint64_t, uint64_t>> misses;
   while (!stopping_) {
     for (int i = 0; i < 20 && !stopping_; i++) Sleep(100);
     std::shared_ptr<Connection> c;
@@ -94,7 +105,7 @@ void Client::statsLoop() {
       meter_.clear();
       peerLoss_ = -1;
       last = c;
-      misses = 0;
+      misses.clear();
     }
     auto s = c->stats();
     meter_.addCounters(s.SendTotalPackets, lostPackets(s.SendSuspectedLostPackets, s.SendSpuriousLostPackets));
@@ -112,11 +123,20 @@ void Client::statsLoop() {
     // Any answer, even "unknown request" from an older exit node, took one round trip.
     if (st || err.rfind("exit node: ", 0) == 0) {
       meter_.addRtt(ms);
-      misses = 0;
-    } else if (!c->closed() && ++misses >= kMaxMisses) {
-      logf("tunnel stalled: the exit node did not answer %d requests in a row; reconnecting", misses);
-      misses = 0;
-      c->shutdown(); // maintain() reconnects
+      misses.clear();
+    } else if (!c->closed()) {
+      uint64_t now = msNow(), recv = c->stats().RecvTotalStreamBytes;
+      misses.emplace_back(now, recv);
+      // Measure from the newest miss that is at least kStallMs old, so what
+      // arrived before the last kStallMs (a burst that has since stopped) does not count.
+      while (misses.size() > 1 && now - misses[1].first >= kStallMs) misses.pop_front();
+      auto [since, recvThen] = misses.front();
+      if (now - since >= kStallMs && recv - recvThen < kStallBytes) {
+        logf("tunnel stalled: no answer from the exit node for %llu s and only %llu bytes arrived; reconnecting",
+             (unsigned long long)((now - since) / 1000), (unsigned long long)(recv - recvThen));
+        misses.clear();
+        c->shutdown(); // maintain() reconnects
+      }
     }
     if (!st) continue;
     // We send nothing more. Without this the stream would stay open, and

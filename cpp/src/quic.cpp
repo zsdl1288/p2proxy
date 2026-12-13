@@ -367,8 +367,13 @@ QUIC_STATUS QUIC_API Connection::callback(HQUIC, void* ctx, QUIC_CONNECTION_EVEN
     std::lock_guard lk(c->mu_);
     if (c->reason_.empty()) {
       QUIC_STATUS st = e->SHUTDOWN_INITIATED_BY_TRANSPORT.Status;
+      // msquic folds most QUIC errors into one status (0x80410003); the
+      // code on the wire says which one it was.
+      char detail[40] = "";
+      if (uint64_t code = e->SHUTDOWN_INITIATED_BY_TRANSPORT.ErrorCode)
+        snprintf(detail, sizeof detail, ", QUIC error 0x%llx", (unsigned long long)code);
       c->reason_ = st == QUIC_STATUS_CONNECTION_IDLE ? "no response from peer (idle timeout)"
-                                                     : "connection lost (" + statusText(st) + ")";
+                                                     : "connection lost (" + statusText(st) + detail + ")";
     }
     break;
   }
