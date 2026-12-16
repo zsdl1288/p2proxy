@@ -18,6 +18,12 @@ const QUIC_BUFFER kAlpn = {sizeof("p2px2") - 1, (uint8_t*)"p2px2"};
 constexpr size_t kRxHigh = 8 << 20, kRxLow = 2 << 20; // receive buffer high/low water marks
 constexpr size_t kTxLimit = 4 << 20;                  // unacknowledged sends per stream
 constexpr size_t kSendChunk = 256 << 10;
+// Size of our IP packets: the smallest msquic allows, and never probed for
+// more. By default msquic tries packets of up to 1500 bytes, and on a line that
+// cannot carry those it tries again every 10 minutes for as long as the
+// connection lives. On one user's line the tunnel got stuck right after such
+// multiples of 10 minutes, and new handshakes then failed for up to 10 more.
+constexpr uint16_t kMtu = 1248;
 
 // msquic sends stream data first come, first served unless told otherwise:
 // a stream with data queued (a download keeps up to kTxLimit there) goes out
@@ -47,6 +53,8 @@ QUIC_SETTINGS baseSettings(Cc cc) {
   s.IsSet.ConnFlowControlWindow = TRUE;
   s.SendBufferingEnabled = TRUE;
   s.IsSet.SendBufferingEnabled = TRUE;
+  s.MinimumMtu = s.MaximumMtu = kMtu;
+  s.IsSet.MinimumMtu = s.IsSet.MaximumMtu = TRUE;
   return s;
 }
 
