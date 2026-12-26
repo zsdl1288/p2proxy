@@ -34,6 +34,13 @@ std::optional<PhysIface> physicalInterface();
 // the default route a TUN adapter installs.
 void bindToInterface(SOCKET s, int ifIndex);
 
+// Size of the tunnel's IP packets: the smallest msquic allows, and never probed
+// for more. By default msquic tries packets of up to 1500 bytes, and on a line
+// that cannot carry those it tries again every 10 minutes for as long as the
+// connection lives. On one user's line the tunnel got stuck right after such
+// multiples of 10 minutes, and new handshakes then failed for up to 10 more.
+constexpr uint16_t kTunnelMtu = 1248;
+
 std::string addrStr(const sockaddr_in& a);
 bool parseAddr(const std::string& s, sockaddr_in& out); // "1.2.3.4:5678"
 bool sameAddr(const sockaddr_in& a, const sockaddr_in& b);

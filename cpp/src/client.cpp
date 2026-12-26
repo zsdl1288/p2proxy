@@ -9,6 +9,12 @@ namespace p2px {
 
 namespace {
 
+// Seconds on the open path before the tunnel is tried again, when it could not
+// start although the test packets got through. The exit node listens for 15 s
+// and then needs a moment to take its port back, so never less than 20. With
+// the 10 s a failed try takes, that is two tries a minute at first.
+constexpr int kRetrySecs[] = {20, 20, 20, 20, 20, 20, 30, 30, 30, 30, 45};
+
 // Reads a short reply up to the end of the stream. A stream that does not
 // end in time is aborted, so it does not stay open.
 bool readReply(Stream& st, std::string& body, int timeoutMs) {
@@ -72,7 +78,8 @@ void Client::setCc(Cc cc) {
     c = conn_;
   }
   if (c) c->shutdown(); // maintain() reconnects with the new setting
-  wakeUp();
+  redo_ = true;         // and so does an attempt in progress: its offer named the old one
+  wakeUp(true);
 }
 
 // Every 2 seconds: sample what we send, and swap link stats with the exit
@@ -173,10 +180,13 @@ void Client::stop() {
   if (speedTh_.joinable()) speedTh_.detach();
 }
 
-void Client::wakeUp() {
+// now: cut even a wait that spares the signaling quota. For what happens
+// rarely and makes waiting pointless: the exit node restarted, a setting changed.
+void Client::wakeUp(bool now) {
   {
     std::lock_guard lk(mu_);
     wake_ = true;
+    if (now) urgent_ = true;
   }
   cv_.notify_all();
 }
@@ -201,15 +211,42 @@ void Client::onSignal(const json& m) {
       if (conn_ && upSince_ < m.value("ts", (int64_t)0)) stale = conn_;
     }
     if (stale) stale->shutdown();
-    wakeUp();
+    // An attempt that holds a path to the process that is gone waits in vain.
+    if (int64_t ts = pathTs_; ts && ts < m.value("ts", (int64_t)0)) redo_ = true;
+    wakeUp(true);
   }
 }
 
+// How long before the next offer may go out. Each one costs a message of the
+// signaling server's free quota, about 250 a day for each end's IP address,
+// and the exit node spends one to answer every client. A line that kept
+// dropping the tunnel once used the quota up overnight, and then nothing
+// could connect for 8 hours. So past 40 offers in 24 hours they are 3 minutes
+// apart, and past 80 a quarter of an hour: never more than about 100 a day.
+int Client::offerWaitMs() {
+  uint64_t now = msNow();
+  while (!offers_.empty() && now - offers_.front() > 24 * 3600 * 1000ull) offers_.pop_front();
+  uint64_t gap = offers_.size() >= 80 ? 900000 : offers_.size() >= 40 ? 180000 : 0;
+  if (offers_.empty() || now - offers_.back() >= gap) return 0;
+  return (int)(gap - (now - offers_.back()));
+}
+
 void Client::maintain() {
-  // Each attempt costs two messages of the signaling server's free quota, so
-  // retries slow down a lot; "hello" or the network returning cuts the wait.
+  // Retries slow down a lot; "hello" or the network returning cuts the wait.
   int backoffMs = 1000;
+  // Waits for ms; less if woken (only a wakeUp(true) cuts a wait that spares the quota).
+  auto pause = [&](int ms, bool sparing) {
+    std::unique_lock lk(mu_);
+    cv_.wait_for(lk, std::chrono::milliseconds(ms), [&] { return (wake_ && !sparing) || urgent_ || stopping_.load(); });
+    wake_ = false;
+  };
   while (!stopping_) {
+    if (int ms = offerWaitMs(); ms > 0 && !urgent_) {
+      logf("%zu connection attempts in the last 24 hours; sparing the signaling quota, next attempt in %d s",
+           offers_.size(), (ms + 999) / 1000);
+      pause(ms, true);
+      if (stopping_) break;
+    }
     std::string err;
     auto c = connectOnce(err);
     if (!c) {
@@ -218,10 +255,9 @@ void Client::maintain() {
         std::lock_guard lk(mu_);
         lastErr_ = err;
       }
+      if (redo_ || urgent_) continue; // dropped on purpose, or no reason to wait: again right away
       logf("could not connect to exit node: %s; retrying in %d s", err.c_str(), backoffMs / 1000);
-      std::unique_lock lk(mu_);
-      cv_.wait_for(lk, std::chrono::milliseconds(backoffMs), [&] { return wake_ || stopping_.load(); });
-      wake_ = false;
+      pause(backoffMs, false);
       backoffMs = std::min(backoffMs * 2, 300000);
       continue;
     }
@@ -248,6 +284,8 @@ void Client::maintain() {
 }
 
 std::shared_ptr<Connection> Client::connectOnce(std::string& err) {
+  redo_ = urgent_ = false;
+  pathTs_ = 0;
   Prober p;
   if (!p.open(physicalInterface(), err)) return nullptr;
   if (stun_.empty()) stun_ = stunServers();
@@ -268,12 +306,15 @@ std::shared_ptr<Connection> Client::connectOnce(std::string& err) {
   json answer;
   int64_t offerTs = unixNow();
   Cc cc = cc_;
-  if (!sig_->publish({{"t", "offer"}, {"s", sid}, {"c", mine}, {"tok", token}, {"name", name}, {"cc", ccName(cc)}},
-                     err)) {
+  // "lc": we can do the line check (see Prober).
+  if (!sig_->publish(
+          {{"t", "offer"}, {"s", sid}, {"c", mine}, {"tok", token}, {"name", name}, {"cc", ccName(cc)}, {"lc", 1}},
+          err)) {
     std::lock_guard lk(mu_);
     answers_.erase(sid);
     return nullptr;
   }
+  offers_.push_back(msNow()); // (one that was not sent cost nothing)
   {
     // An exit node that was still starting ignores offers. A "hello" sent
     // after our offer means it is ready now, so stop waiting and offer again.
@@ -293,24 +334,61 @@ std::shared_ptr<Connection> Client::connectOnce(std::string& err) {
     err = "exit node did not answer (is it running, with the same key?)";
     return nullptr;
   }
+  pathTs_ = answer.value("ts", (int64_t)0);
   auto peer = p.punch(answer.value("c", std::vector<std::string>{}), sidBytes, 12000, stopping_);
   if (!peer) {
     err = "could not open a direct path to the exit node (hole punching failed)";
     return nullptr;
   }
+  // From here on the two ends hold the path they opened: see Prober. An older
+  // exit node cannot; with it there is one try, as before.
+  bool held = answer.value("lc", 0) == 1;
   sockaddr_in local = p.local();
-  p.close(); // msquic takes the same port, which the probes opened in the NAT
-  Sleep(200); // give the exit node a moment to start listening
-  auto c = Connection::connect(local, *peer, answer.value("fp", ""), cc, 10000, err);
-  if (!c) return nullptr;
-  auto st = c->openStream(err);
-  if (!st || !writeHeader(*st, kHello, token + "\n" + name) || !readStatus(*st, err, 10000)) {
-    if (err.empty()) err = "exit node did not accept us";
-    c->shutdown();
-    return nullptr;
+  std::string fp = answer.value("fp", "");
+  uint64_t deadline = msNow() + kHoldPathMs;
+  auto stop = [&] { return stopping_ || redo_; };
+  auto waiting = [&](const std::string& why) {
+    std::lock_guard lk(mu_);
+    lastErr_ = why;
+  };
+  for (int tries = 0;; tries++) {
+    if (held) {
+      int n = sizeof kRetrySecs / sizeof kRetrySecs[0];
+      auto line = p.awaitLine(
+          *peer, sidBytes, tries ? kRetrySecs[std::min(tries - 1, n - 1)] * 1000ull : 0, deadline, stop,
+          [](const std::string& s) { logf("%s", s.c_str()); },
+          [&] { waiting("the line is holding back large packets; waiting for it to let them through"); });
+      if (line != Prober::Line::Ready) {
+        if (line == Prober::Line::Stopped) err = "starting over";
+        else if (msNow() > deadline) err = "the tunnel could not start on this path; starting over with a new one";
+        else err = "the path to the exit node went quiet";
+        return nullptr;
+      }
+    }
+    p.close(); // msquic takes the same port, which the probes opened in the NAT
+    Sleep(held ? 100 : 200); // give the exit node a moment to start listening
+    err.clear();
+    auto c = Connection::connect(local, *peer, fp, cc, 10000, err);
+    if (c) {
+      auto st = c->openStream(err);
+      if (st && writeHeader(*st, kHello, token + "\n" + name) && readStatus(*st, err, 10000)) {
+        st->finish();
+        return c;
+      }
+      if (err.empty()) err = "exit node did not accept us";
+      c->shutdown();
+      c.reset();
+    }
+    if (!held) return nullptr;
+    err = "the tunnel could not start (" + err + ") although test packets of its size got through both ways";
+    if (stop() || msNow() > deadline) return nullptr;
+    if (std::string e; !p.reopen(e)) {
+      err += "; " + e;
+      return nullptr;
+    }
+    logf("%s; trying again on the same path, which needs no signaling", err.c_str());
+    waiting(err);
   }
-  st->finish();
-  return c;
 }
 
 std::shared_ptr<Stream> Client::open(uint8_t kind, const std::string& target, int waitMs, std::string& err) {

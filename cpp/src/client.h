@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -42,7 +43,8 @@ private:
   void fetchNodeInfo();
   void statsLoop();
   void onSignal(const json& m);
-  void wakeUp();
+  void wakeUp(bool now = false);
+  int offerWaitMs();
   void runSpeedTest();
   double measure(const char* phase, const std::function<void(uint64_t deadline, std::atomic<uint64_t>& bytes)>& work,
                  std::string& err);
@@ -52,6 +54,10 @@ private:
   SocksServer socks_;
   std::thread maint_;
   std::atomic<bool> stopping_{false};
+  std::atomic<bool> redo_{false};   // drop the attempt in progress
+  std::atomic<bool> urgent_{false}; // connect without waiting (see wakeUp)
+  std::atomic<int64_t> pathTs_{0};  // when the exit node sent the answer the attempt in progress rests on
+  std::deque<uint64_t> offers_;   // when we sent each offer of the last 24 hours (maintain's thread only)
   std::atomic<Cc> cc_{Cc::Bbr};
   LinkMeter meter_;                 // loss of what we send, and probe round trips
   std::atomic<double> peerLoss_{-1}; // loss of what the exit node sends us, as it reports

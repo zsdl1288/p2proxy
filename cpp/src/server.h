@@ -46,6 +46,8 @@ private:
     std::mutex mu;
     std::condition_variable cv;
     bool authed = false, taken = false;
+    bool failed = false;            // the exit node gave up waiting for this connection
+    std::weak_ptr<Connection> conn; // the connection taken, if any
   };
 
   void onSignal(const json& m);

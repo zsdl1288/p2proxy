@@ -1,5 +1,6 @@
 #include "server.h"
 
+#include <deque>
 #include <thread>
 
 #include "stun.h"
@@ -120,7 +121,8 @@ void Server::handleOffer(json m) {
   if (stun_.empty()) stun_ = stunServers();
   bool sym = false;
   auto mine = p.gather(stun_, sym);
-  if (!sig_->publish({{"t", "answer"}, {"s", sid}, {"c", mine}, {"fp", cert_.fingerprint}}, err)) {
+  // "lc": we can do the line check (see Prober); it runs if the client's offer says the same.
+  if (!sig_->publish({{"t", "answer"}, {"s", sid}, {"c", mine}, {"fp", cert_.fingerprint}, {"lc", 1}}, err)) {
     logf("%s: could not answer: %s", name.c_str(), err.c_str());
     return;
   }
@@ -129,30 +131,66 @@ void Server::handleOffer(json m) {
     logf("%s: no direct path (hole punching failed)", name.c_str());
     return;
   }
+  // From here on the two ends hold the path they opened: see Prober. An older
+  // client cannot; with it there is one try, as before.
+  bool held = m.value("lc", 0) == 1;
   sockaddr_in local = p.local();
-  p.close(); // msquic takes the same port, which the probes opened in the NAT
-
-  auto sess = std::make_shared<Session>();
-  sess->token = m.value("tok", "");
-  sess->cc = parseCc(m.value("cc", "bbr")); // older clients send none: BBR
-  sess->name = name;
+  uint64_t deadline = msNow() + kHoldPathMs + 5 * 60000; // the client gives up first
   std::weak_ptr<Server> weak = shared_from_this();
-  auto listener = Listener::start(
-      local,
-      [weak, sess](HQUIC h, const sockaddr_in& remote) {
-        auto s = weak.lock();
-        return s && s->accept(h, remote, sess);
-      },
-      err);
-  if (!listener) {
-    logf("%s: %s", name.c_str(), err.c_str());
-    return;
+  for (;;) {
+    if (held) {
+      auto line = p.serveLine(*peer, sidBytes, deadline, stopping_,
+                              [&](const std::string& s) { logf("%s: %s", name.c_str(), s.c_str()); });
+      if (line != Prober::Line::Ready) {
+        if (line == Prober::Line::Lost) logf("%s: the open path went quiet", name.c_str());
+        return;
+      }
+    }
+    p.close(); // msquic takes the same port, which the probes opened in the NAT
+
+    auto sess = std::make_shared<Session>(); // one for each try: it takes one connection
+    sess->token = m.value("tok", "");
+    sess->cc = parseCc(m.value("cc", "bbr")); // older clients send none: BBR
+    sess->name = name;
+    auto listener = Listener::start(
+        local,
+        [weak, sess](HQUIC h, const sockaddr_in& remote) {
+          auto s = weak.lock();
+          return s && s->accept(h, remote, sess);
+        },
+        err);
+    if (!listener) {
+      logf("%s: %s", name.c_str(), err.c_str());
+      return;
+    }
+    std::shared_ptr<Connection> half; // a connection that began and did not finish
+    {
+      std::unique_lock lk(sess->mu);
+      sess->cv.wait_for(lk, std::chrono::seconds(15), [&] { return sess->authed || stopping_; });
+      if (sess->authed || stopping_) return; // (the connection keeps the port)
+      sess->failed = true;
+      half = sess->conn.lock();
+    }
+    sess->cv.notify_all();
+    if (!held) {
+      logf("%s: did not finish connecting", name.c_str());
+      return;
+    }
+    logf("%s: did not finish connecting, although test packets of the tunnel's size got through both ways; "
+         "staying on the same path, which needs no signaling",
+         name.c_str());
+    // Take the port back.
+    listener.reset();
+    if (half) {
+      half->shutdown();
+      half->waitClosed(3000);
+      half.reset();
+    }
+    if (!p.reopen(err)) {
+      logf("%s: %s", name.c_str(), err.c_str());
+      return;
+    }
   }
-  std::unique_lock lk(sess->mu);
-  if (!sess->cv.wait_for(lk, std::chrono::seconds(15), [&] { return sess->authed || stopping_; }))
-    logf("%s: did not finish connecting", name.c_str());
-  lk.unlock();
-  listener.reset(); // stop listening; the connection keeps the port
 }
 
 bool Server::accept(HQUIC h, const sockaddr_in& remote, std::shared_ptr<Session> sess) {
@@ -176,11 +214,15 @@ bool Server::accept(HQUIC h, const sockaddr_in& remote, std::shared_ptr<Session>
     std::thread([s, sess, wc, st] { s->serveStream(sess, wc, st); }).detach();
   });
   if (!client->conn) return false;
+  {
+    std::lock_guard lk(sess->mu);
+    sess->conn = client->conn;
+  }
   // Kept alive by the session until authenticated; afterwards by watch().
   std::thread([self = shared_from_this(), client, sess] {
     {
       std::unique_lock lk(sess->mu);
-      sess->cv.wait_for(lk, std::chrono::seconds(20), [&] { return sess->authed; });
+      sess->cv.wait_for(lk, std::chrono::seconds(20), [&] { return sess->authed || sess->failed; });
       if (!sess->authed) {
         lk.unlock();
         client->conn->shutdown();
@@ -199,12 +241,40 @@ void Server::watch(std::shared_ptr<Client> c) {
     clients_.push_back(c);
   }
   logf("%s connected from %s (%s)", c->name.c_str(), c->addr.c_str(), ccName(c->cc));
-  // Sample what we send to this client, for its loss rate.
+  // Sample what we send to this client, for its loss rate. Also keep two
+  // minutes of byte counts: how busy the tunnel was just before it dropped
+  // tells a line that cuts heavy traffic from one that simply fails.
+  struct Sample {
+    uint64_t ms, sent, recv;
+  };
+  std::deque<Sample> hist;
+  uint64_t began = msNow(), heardMs = began; // heardMs: when anything last arrived from the client
   while (!c->conn->waitClosed(2000)) {
     auto s = c->conn->stats();
     c->meter.addCounters(s.SendTotalPackets, lostPackets(s.SendSuspectedLostPackets, s.SendSpuriousLostPackets));
+    uint64_t now = msNow();
+    if (hist.empty() || s.RecvTotalBytes != hist.back().recv) heardMs = now;
+    hist.push_back({now, s.SendTotalBytes, s.RecvTotalBytes});
+    while (hist.size() > 1 && now - hist[1].ms >= 120000) hist.pop_front();
   }
-  logf("%s disconnected: %s", c->name.c_str(), c->conn->reason().c_str());
+  std::string busy;
+  if (!hist.empty()) {
+    // The minute (or less) up to when the client was last heard.
+    Sample to = hist.front(), from = hist.front();
+    for (auto& h : hist) {
+      if (h.ms <= heardMs) to = h;
+      if (h.ms + 60000 <= heardMs) from = h;
+    }
+    char b[300];
+    int n = snprintf(b, sizeof b, "; up %llu min, %.1f MB to it and %.1f MB from it; last heard %llu s before",
+                     (unsigned long long)((msNow() - began) / 60000), hist.back().sent / 1e6, hist.back().recv / 1e6,
+                     (unsigned long long)((msNow() - heardMs) / 1000));
+    if (to.ms > from.ms)
+      snprintf(b + n, sizeof b - n, ", and in the %llu s up to then %.2f MB to it and %.2f MB from it",
+               (unsigned long long)((to.ms - from.ms) / 1000), (to.sent - from.sent) / 1e6, (to.recv - from.recv) / 1e6);
+    busy = b;
+  }
+  logf("%s disconnected: %s%s", c->name.c_str(), c->conn->reason().c_str(), busy.c_str());
   std::lock_guard lk(mu_);
   std::erase(clients_, c);
 }
