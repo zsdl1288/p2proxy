@@ -2,3 +2,5 @@
 # cmd.exe needs CRLF, whatever the checkout's line-ending settings.
 *.bat text eol=crlf
 *.cmd text eol=crlf
+# vcpkg uses these as they are; keep every byte, whatever the settings.
+cpp/ports/** -text

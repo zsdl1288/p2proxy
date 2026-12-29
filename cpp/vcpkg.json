@@ -11,5 +11,9 @@
     "nlohmann-json",
     "webview2",
     "libsodium"
-  ]
+  ],
+  "vcpkg-configuration": {
+    "$comment": "ports/msquic fixes a memory leak; its portfile.cmake says when it can go.",
+    "overlay-ports": ["ports"]
+  }
 }
