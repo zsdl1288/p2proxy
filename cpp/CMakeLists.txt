@@ -30,6 +30,7 @@ add_executable(p2proxy WIN32
   src/signal.cpp
   src/quic.cpp
   src/tunnel.cpp
+  src/dial.cpp
   src/server.cpp
   src/client.cpp
   src/socks.cpp

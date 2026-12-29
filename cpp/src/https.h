@@ -83,4 +83,10 @@ HttpResult httpsRequest(const std::string& method, const std::string& url, const
 // Falls back to the system resolver, skipping fake IPs. Results are cached.
 std::vector<in_addr> resolveIPv4(const std::string& host);
 
+// What a computer in mainland China would get for this name. Many services
+// there answer by where the question comes from, and the resolvers (Google,
+// then AliDNS) let us name a network. host must be a plain DNS name. Results
+// are cached; empty if there is no answer.
+std::vector<in_addr> resolveMainlandIPv4(const std::string& host);
+
 } // namespace p2px

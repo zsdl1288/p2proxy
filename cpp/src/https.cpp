@@ -89,6 +89,26 @@ std::vector<in_addr> dohLookup(const std::string& url, int64_t& ttl, std::string
   return out;
 }
 
+// Asks the resolvers in turn and keeps the first answer under key, for its TTL
+// but at least minTtl seconds and at most 10 minutes.
+std::vector<in_addr> cachedLookup(const std::string& key, const std::vector<std::string>& urls, int64_t minTtl,
+                                  std::string& err) {
+  {
+    std::lock_guard lk(dnsMu);
+    if (auto it = dnsCache.find(key); it != dnsCache.end() && it->second.expiresMs > msNow()) return it->second.ips;
+  }
+  for (auto& url : urls) {
+    int64_t ttl = 600;
+    auto ips = dohLookup(url, ttl, err);
+    if (ips.empty()) continue;
+    std::lock_guard lk(dnsMu);
+    if (dnsCache.size() > 1000) dnsCache.clear();
+    dnsCache[key] = {ips, msNow() + (uint64_t)std::clamp<int64_t>(ttl, minTtl, 600) * 1000};
+    return ips;
+  }
+  return {};
+}
+
 } // namespace
 
 HttpsRequest::~HttpsRequest() { close(); }
@@ -464,22 +484,20 @@ HttpResult httpsRequest(const std::string& method, const std::string& url, const
   return r;
 }
 
-std::vector<in_addr> resolveIPv4(const std::string& host) {
-  {
-    std::lock_guard lk(dnsMu);
-    if (auto it = dnsCache.find(host); it != dnsCache.end() && it->second.expiresMs > msNow()) return it->second.ips;
-  }
-  const std::string resolvers[] = {"https://1.1.1.1/dns-query?type=A&name=" + host,
-                                   "https://223.5.5.5/resolve?type=1&name=" + host};
+std::vector<in_addr> resolveMainlandIPv4(const std::string& host) {
+  // A network of China Telecom in Guangzhou. In our tests every address given
+  // for it could be reached from abroad; China Unicom's often could not.
+  const std::string net = "&edns_client_subnet=202.96.128.0/24&name=" + host;
   std::string err;
-  for (auto& url : resolvers) {
-    int64_t ttl = 600;
-    auto ips = dohLookup(url, ttl, err);
-    if (ips.empty()) continue;
-    std::lock_guard lk(dnsMu);
-    dnsCache[host] = {ips, msNow() + (uint64_t)std::clamp<int64_t>(ttl, 60, 600) * 1000};
-    return ips;
-  }
+  return cachedLookup("cn:" + host, {"https://8.8.8.8/resolve?type=A" + net, "https://223.5.5.5/resolve?type=1" + net},
+                      300, err);
+}
+
+std::vector<in_addr> resolveIPv4(const std::string& host) {
+  std::string err;
+  auto ips = cachedLookup(
+      host, {"https://1.1.1.1/dns-query?type=A&name=" + host, "https://223.5.5.5/resolve?type=1&name=" + host}, 60, err);
+  if (!ips.empty()) return ips;
   logf("DNS-over-HTTPS lookup of %s failed (%s); trying the system resolver", host.c_str(), err.c_str());
   std::vector<in_addr> out;
   addrinfo hints{}, *res = nullptr;

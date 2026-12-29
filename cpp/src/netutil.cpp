@@ -88,51 +88,6 @@ bool isPrivate(const in_addr& a) {
   return (v >> 24) == 10 || (v >> 20) == 0xAC1 || (v >> 16) == 0xC0A8;
 }
 
-SOCKET tcpConnect(const std::string& host, uint16_t port, int timeoutMs, std::string& err) {
-  addrinfo hints{}, *res = nullptr;
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_protocol = IPPROTO_TCP;
-  if (int rc = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res); rc != 0) {
-    err = "cannot resolve " + host;
-    return INVALID_SOCKET;
-  }
-  SOCKET result = INVALID_SOCKET;
-  err = "connection to " + host + " failed";
-  for (auto* ai = res; ai && result == INVALID_SOCKET; ai = ai->ai_next) {
-    SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (s == INVALID_SOCKET) continue;
-    u_long nb = 1;
-    ioctlsocket(s, FIONBIO, &nb);
-    if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) != 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
-      fd_set w, e;
-      FD_ZERO(&w);
-      FD_ZERO(&e);
-      FD_SET(s, &w);
-      FD_SET(s, &e);
-      timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-      if (select(0, nullptr, &w, &e, &tv) == 1 && FD_ISSET(s, &w)) {
-        int soerr = 0, len = sizeof soerr;
-        getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&soerr, &len);
-        if (soerr == 0) result = s;
-        else if (soerr == WSAECONNREFUSED) err = "connection refused by " + host;
-      } else {
-        err = "connection to " + host + " timed out";
-      }
-    }
-    if (result == INVALID_SOCKET) {
-      closesocket(s);
-      continue;
-    }
-    nb = 0;
-    ioctlsocket(s, FIONBIO, &nb);
-    BOOL one = TRUE;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one);
-  }
-  freeaddrinfo(res);
-  return result;
-}
-
 bool sendAll(SOCKET s, const void* p, size_t n) {
   auto* b = (const char*)p;
   while (n > 0) {

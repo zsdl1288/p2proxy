@@ -3,6 +3,7 @@
 #include <deque>
 #include <thread>
 
+#include "dial.h"
 #include "stun.h"
 #include "update.h"
 
@@ -326,7 +327,7 @@ void Server::serveStream(std::shared_ptr<Session> sess, std::weak_ptr<Client> wc
       st->finish();
       return;
     }
-    SOCKET s = tcpConnect(host, port, 10000, err);
+    SOCKET s = dialTarget(host, port, 10000, err);
     if (s == INVALID_SOCKET) {
       writeStatus(*st, err);
       st->finish();
@@ -337,7 +338,7 @@ void Server::serveStream(std::shared_ptr<Session> sess, std::weak_ptr<Client> wc
       st->abort();
       return;
     }
-    relay(s, st);
+    relay(awaitAnswer(s, *st, host, port), st);
     return;
   }
   case kUdp:
@@ -500,12 +501,8 @@ void Server::serveUdp(std::shared_ptr<Stream> st) {
       std::string host;
       uint16_t port = 0;
       if (!splitHostPort(addr, host, port)) continue;
-      addrinfo hints{}, *res = nullptr;
-      hints.ai_family = AF_INET;
-      hints.ai_socktype = SOCK_DGRAM;
-      if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0) continue;
-      sockaddr_in a = *(sockaddr_in*)res->ai_addr;
-      freeaddrinfo(res);
+      sockaddr_in a{};
+      if (!datagramTarget(host, port, a)) continue;
       if (resolved.size() > 1024) resolved.clear();
       it = resolved.emplace(addr, a).first;
     }

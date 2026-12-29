@@ -46,8 +46,6 @@ bool parseAddr(const std::string& s, sockaddr_in& out); // "1.2.3.4:5678"
 bool sameAddr(const sockaddr_in& a, const sockaddr_in& b);
 bool isPrivate(const in_addr& a);
 
-// Connects with a timeout; host may be a name. INVALID_SOCKET on failure.
-SOCKET tcpConnect(const std::string& host, uint16_t port, int timeoutMs, std::string& err);
 bool sendAll(SOCKET s, const void* p, size_t n);
 bool recvAll(SOCKET s, void* p, size_t n);
 
