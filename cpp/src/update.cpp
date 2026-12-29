@@ -2,11 +2,13 @@
 
 #include <sodium.h>
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <vector>
 
 #include "crypto.h"
+#include "https.h"
 #include "signal.h"
 
 #include <winhttp.h>
@@ -49,9 +51,11 @@ struct Handle {
   operator HINTERNET() const { return h; }
 };
 
-// Downloads use WinHTTP, which follows GitHub's redirects to its file servers.
-// Only the exit node fetches directly (clients fetch through it), and it runs
-// no TUN proxy, so unlike signaling this needs no pinning to the adapter.
+constexpr size_t kMaxDownload = 64 << 20;
+
+// The exit node's downloads use WinHTTP, which follows GitHub's redirects to
+// its file servers. It runs no TUN proxy, so unlike signaling this needs no
+// pinning to the adapter.
 bool winhttpGet(const std::string& url, std::string& body, std::string& err) {
   static HINTERNET session = [] {
     HINTERNET h = WinHttpOpen(L"p2proxy/2", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
@@ -97,7 +101,7 @@ bool winhttpGet(const std::string& url, std::string& body, std::string& err) {
   DWORD n = 0;
   while (WinHttpReadData(req, buf, sizeof buf, &n) && n > 0) {
     body.append(buf, n);
-    if (body.size() > (64 << 20)) break;
+    if (body.size() > kMaxDownload) break;
   }
   return true;
 }
@@ -118,7 +122,48 @@ bool allowedFetchUrl(const std::string& url) {
 }
 
 Fetcher directFetcher() {
-  return [](const std::string& url, std::string& body, std::string& err) { return winhttpGet(url, body, err); };
+  return [](const Source& from, std::string& body, std::string& err) { return winhttpGet(from.url, body, err); };
+}
+
+bool pinnedDownload(std::string url, std::string& body, std::string& err, const std::atomic<bool>& cancel,
+                    std::atomic<uint64_t>& got) {
+  // The API only describes a file unless asked for the file itself.
+  const bool file = url.find("/releases/assets/") != std::string::npos;
+  const std::string accept = file ? "Accept: application/octet-stream" : "Accept: application/vnd.github+json";
+  body.clear();
+  size_t best = 0; // the furthest a connection has come
+  // Gives up after three connections in a row that came hardly any further.
+  for (int failed = 0, hops = 0; failed < 3 && !cancel;) {
+    if (failed > 0) Sleep(1000);
+    std::vector<std::string> headers{accept};
+    if (!body.empty()) headers.push_back("Range: bytes=" + std::to_string(body.size()) + "-");
+    HttpsRequest req;
+    if (!req.open("GET", url, "", headers, 10000, &cancel, err)) {
+      failed++;
+      continue;
+    }
+    if (req.status() / 100 == 3 && !req.location().empty() && ++hops <= 5) {
+      url = req.location();
+      continue;
+    }
+    if (req.status() == 200) {
+      body.clear(); // the whole file, even if we asked for the rest
+    } else if (req.status() != 206) {
+      err = "download failed (HTTP " + std::to_string(req.status()) + ")";
+      return false;
+    }
+    for (size_t had = body.size(); body.size() <= kMaxDownload && req.read(body); had = body.size())
+      got += body.size() - had;
+    if (body.size() > kMaxDownload) {
+      err = "the download is too large";
+      return false;
+    }
+    if (req.err().empty()) return true;
+    err = req.err();
+    failed = body.size() >= best + (64 << 10) ? 0 : failed + 1;
+    best = std::max(best, body.size());
+  }
+  return false;
 }
 
 bool newerVersion(const std::string& a, const std::string& b) {
@@ -135,8 +180,9 @@ bool latestRelease(const Fetcher& fetch, Release& out, std::string& err) {
     err = "this is a development build without updates";
     return false;
   }
+  const std::string list = apiBase() + "/repos/" + P2PX_REPO + "/releases?per_page=10"; // the newest ones
   std::string body;
-  if (!fetch(apiBase() + "/repos/" + P2PX_REPO + "/releases?per_page=30", body, err)) return false;
+  if (!fetch({list, list}, body, err)) return false;
   try {
     bool found = false;
     for (auto& r : json::parse(body)) {
@@ -146,7 +192,7 @@ bool latestRelease(const Fetcher& fetch, Release& out, std::string& err) {
       if (found && !newerVersion(tag, out.tag)) continue;
       out = {tag, r.value("html_url", ""), {}};
       for (auto& a : r.value("assets", json::array()))
-        out.assets[a.value("name", "")] = a.value("browser_download_url", "");
+        out.assets[a.value("name", "")] = {a.value("browser_download_url", ""), a.value("url", "")};
       found = true;
     }
     if (!found) err = "no v2 release found";
@@ -163,16 +209,16 @@ bool installRelease(const Fetcher& fetch, const Release& rel, std::string& err) 
     err = "this build cannot verify updates";
     return false;
   }
-  auto url = [&](const std::string& name) {
+  auto source = [&](const std::string& name) {
     auto it = rel.assets.find(name);
-    return it == rel.assets.end() ? std::string() : it->second;
+    return it == rel.assets.end() ? Source{} : it->second;
   };
   std::string sums, sig;
-  if (url("checksums.txt").empty() || url("checksums.txt.sig").empty()) {
+  if (source("checksums.txt").url.empty() || source("checksums.txt.sig").url.empty()) {
     err = "the release has no signed checksums";
     return false;
   }
-  if (!fetch(url("checksums.txt"), sums, err) || !fetch(url("checksums.txt.sig"), sig, err)) return false;
+  if (!fetch(source("checksums.txt"), sums, err) || !fetch(source("checksums.txt.sig"), sig, err)) return false;
   Bytes sigBytes;
   std::string msg = signedMessage(rel.tag, sums);
   if (sodium_init() < 0 || !unbase64(trim(sig), sigBytes) || sigBytes.size() != crypto_sign_BYTES ||
@@ -197,7 +243,7 @@ bool installRelease(const Fetcher& fetch, const Release& rel, std::string& err) 
     for (auto& f : staged) DeleteFileW((dir + L"\\" + toWide(f) + L".new").c_str());
   };
   for (const char* f : kFiles) {
-    if (!want.count(f) || url(f).empty()) {
+    if (!want.count(f) || source(f).url.empty()) {
       if (strcmp(f, "p2proxy.exe") == 0) {
         err = "the release has no p2proxy.exe";
         unstage();
@@ -206,7 +252,7 @@ bool installRelease(const Fetcher& fetch, const Release& rel, std::string& err) 
       continue; // e.g. runtime DLLs left out of a release
     }
     std::string body;
-    if (!fetch(url(f), body, err)) {
+    if (!fetch(source(f), body, err)) {
       err = std::string(f) + ": " + err;
       unstage();
       return false;

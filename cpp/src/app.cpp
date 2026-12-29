@@ -113,10 +113,6 @@ void App::shutdown() {
   stopRole();
 }
 
-namespace {
-const char* const kNoTunnel = "the tunnel to the exit node is down"; // the page has its own words for this
-}
-
 bool App::tunnelUp() {
   std::shared_ptr<Client> c;
   {
@@ -131,30 +127,34 @@ Fetcher App::fetcher(int waitMs) {
   std::shared_ptr<Client> c;
   {
     std::lock_guard lk(mu_);
-    if (role_ == "client") c = client_;
-    if (role_ == "client" && !c)
-      return [](const std::string&, std::string&, std::string& err) {
-        err = "not connected to an exit node";
-        return false;
-      };
+    if (role_ != "client") return directFetcher();
+    c = client_;
   }
-  if (!c) return directFetcher();
-  // Nothing goes out directly from a client: the exit node downloads for us.
-  return [c, waitMs](const std::string& url, std::string& body, std::string& err) {
-    return c->fetch(url, body, err, waitMs);
+  // A client downloads through its exit node, because GitHub is slow and
+  // unreliable from China. If there is no tunnel, or that fails, it goes to
+  // GitHub itself: an update must not depend on what it may have to repair.
+  return [this, c, waitMs](const Source& from, std::string& body, std::string& err) {
+    std::string tunnelErr;
+    if (c && c->connected() && c->fetch(from.url, body, tunnelErr, waitMs)) {
+      got_ += body.size();
+      return true;
+    }
+    if (pinnedDownload(from.apiUrl, body, err, stopChecks_, got_)) return true;
+    logf("could not download from GitHub directly: %s", err.c_str());
+    err = (tunnelErr.empty() ? "" : tunnelErr + "; ") + "directly from GitHub: " + err;
+    return false;
   };
 }
 
 bool App::checkUpdates(std::string& err) {
   Release rel;
-  bool up = tunnelUp(), ok = up && latestRelease(fetcher(30000), rel, err);
+  bool up = tunnelUp(), ok = latestRelease(fetcher(30000), rel, err);
   // A request fails a moment before its connection counts as closed.
   for (int i = 0; !ok && up && i < 10; i++) {
     Sleep(50);
     up = tunnelUp();
   }
-  noTunnel_ = !up;
-  if (!up) err = kNoTunnel;
+  noTunnel_ = !ok && !up;
   std::lock_guard lk(updMu_);
   if (ok) {
     if (newerVersion(rel.tag, P2PX_VERSION) && rel.tag != latest_.tag)
@@ -173,16 +173,15 @@ bool App::updateSelf(std::string& err) {
     err = "an update is already running";
     return false;
   }
+  got_ = 0;
   Release rel;
-  bool ok = tunnelUp();
-  if (!ok) err = kNoTunnel;
-  ok = ok && latestRelease(fetcher(120000), rel, err);
+  bool ok = latestRelease(fetcher(120000), rel, err);
   if (ok && !newerVersion(rel.tag, P2PX_VERSION)) {
     err = std::string("already running the latest version (") + P2PX_VERSION + ")";
     ok = false;
   }
   if (ok) {
-    logf("updating to %s", rel.tag.c_str());
+    logf("updating to %s%s", rel.tag.c_str(), tunnelUp() ? "" : ", downloading from GitHub directly");
     ok = installRelease(fetcher(120000), rel, err);
   }
   if (!ok) {
@@ -216,7 +215,7 @@ void App::startUpdateChecks() {
       for (int i = 0; i < wait * 10 && !stopChecks_ && !(noTunnel_ && tunnelUp()); i++) Sleep(100);
       if (stopChecks_) break;
       std::string err;
-      // Again after 6 hours, or an hour after a failure; if there was no tunnel, as soon as there is one.
+      // Again after 6 hours, or an hour after a failure; if there was no tunnel then, as soon as there is one.
       wait = checkUpdates(err) ? 6 * 3600 : 3600;
     }
   }).detach();
@@ -231,7 +230,8 @@ json App::updateState() {
             {"checked_at", checkedAt_},
             {"check_error", checkErr_},
             {"no_tunnel", noTunnel_.load()},
-            {"updating", updating_.load()}};
+            {"updating", updating_.load()},
+            {"downloaded", got_.load()}};
   if (auto c = client()) j["node_version"] = c->nodeVersion();
   return j;
 }

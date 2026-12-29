@@ -59,7 +59,8 @@ private:
   std::string checkErr_;
   int64_t checkedAt_ = 0; // when GitHub last answered a check
   std::atomic<bool> updating_{false}, stopChecks_{false};
-  std::atomic<bool> noTunnel_{false}; // the last check failed for want of a tunnel; the next comes with the tunnel
+  std::atomic<bool> noTunnel_{false}; // the last check failed without a tunnel; the next comes with the tunnel
+  std::atomic<uint64_t> got_{0};      // bytes downloaded for the running update
   std::function<void()> restartHook_;
 };
 

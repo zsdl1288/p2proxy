@@ -12,12 +12,12 @@
 
 namespace p2px {
 
-// A small HTTPS/1.1 client for p2proxy's own control traffic (signaling and
-// DNS-over-HTTPS). Its sockets are pinned to the physical adapter, like the
-// tunnel's UDP socket, so a TUN-mode proxy such as Clash never sees them: no
-// proxy rule, fake IP or proxy DNS is involved, and a restarted client can
-// reach the exit node while the TUN still routes everything else into the
-// (not yet running) tunnel. TLS is Windows' own Schannel.
+// A small HTTPS/1.1 client for p2proxy's own traffic: signaling, DNS-over-HTTPS
+// and the updates of a client without a tunnel. Its sockets are pinned to the
+// physical adapter, like the tunnel's UDP socket, so a TUN-mode proxy such as
+// Clash never sees them: no proxy rule, fake IP or proxy DNS is involved, and a
+// restarted client can reach the exit node while the TUN still routes everything
+// else into the (not yet running) tunnel. TLS is Windows' own Schannel.
 class HttpsRequest {
 public:
   HttpsRequest() = default;
@@ -32,6 +32,8 @@ public:
             const std::vector<std::string>& headers, int timeoutMs, const std::atomic<bool>* cancel,
             std::string& err);
   int status() const { return status_; }
+  // Where a redirect points.
+  const std::string& location() const { return location_; }
   // Appends the next piece of the body (chunked encoding removed). False at
   // the end of the body, or on an error, which err() then names.
   bool read(std::string& out);
@@ -61,6 +63,7 @@ private:
   std::string raw_; // decrypted body bytes not yet decoded
 
   int status_ = 0;
+  std::string location_;
   enum class Framing { Length, Chunked, UntilClose } framing_ = Framing::UntilClose;
   uint64_t left_ = 0;      // bytes left in the body (Length) or current chunk (Chunked)
   bool chunkCrlf_ = false; // a chunk's data is done; its CRLF is next

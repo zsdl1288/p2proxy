@@ -181,8 +181,9 @@ bool HttpsRequest::open(const std::string& method, const std::string& url, const
     pos = next;
     size_t colon = line.find(':');
     if (colon == std::string::npos) continue;
-    std::string name = lower(trim(line.substr(0, colon))), value = lower(trim(line.substr(colon + 1)));
-    if (name == "transfer-encoding" && value.find("chunked") != std::string::npos) chunked = true;
+    std::string name = lower(trim(line.substr(0, colon))), value = trim(line.substr(colon + 1));
+    if (name == "transfer-encoding" && lower(value).find("chunked") != std::string::npos) chunked = true;
+    if (name == "location") location_ = value;
     if (name == "content-length") {
       hasLength = true;
       left_ = strtoull(value.c_str(), nullptr, 10);

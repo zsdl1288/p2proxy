@@ -374,12 +374,13 @@ void Server::serveStream(std::shared_ptr<Session> sess, std::weak_ptr<Client> wc
     return;
   }
   case kFetch: {
-    // Clients update through us, so their downloads never go out directly.
-    // They verify signatures themselves; we only carry the bytes.
+    // Clients update through us while they have a tunnel: GitHub is slow and
+    // unreliable from China. They verify signatures themselves; we only carry
+    // the bytes.
     std::string body, err;
     if (!allowedFetchUrl(target)) {
       writeStatus(*st, "only GitHub downloads are allowed");
-    } else if (!directFetcher()(target, body, err)) {
+    } else if (!directFetcher()({target, target}, body, err)) {
       writeStatus(*st, err);
     } else if (writeStatus(*st, "")) {
       st->write(body.data(), body.size());

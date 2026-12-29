@@ -1,19 +1,34 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
 
 namespace p2px {
 
-struct Release {
-  std::string tag, url;
-  std::map<std::string, std::string> assets; // file name -> download URL
+// The two addresses of one download: the public one, which is all an exit node
+// is asked for, and the same file at GitHub's API.
+struct Source {
+  std::string url, apiUrl;
 };
 
-// Downloads one URL. A client fetches through its exit node, so updating
-// sends nothing directly; the exit node fetches directly.
-using Fetcher = std::function<bool(const std::string& url, std::string& body, std::string& err)>;
+struct Release {
+  std::string tag, url;
+  std::map<std::string, Source> assets; // by file name
+};
+
+using Fetcher = std::function<bool(const Source& from, std::string& body, std::string& err)>;
+// How an exit node downloads.
 Fetcher directFetcher();
+
+// How a client downloads without a tunnel: pinned to the physical adapter like
+// the signaling, as a TUN proxy would send it into the tunnel that is down. It
+// takes the API's address of a file, because github.com itself often does not
+// answer in China while the API and the file servers do. A download that is
+// cut off goes on where it stopped. got counts the bytes as they arrive.
+bool pinnedDownload(std::string apiUrl, std::string& body, std::string& err, const std::atomic<bool>& cancel,
+                    std::atomic<uint64_t>& got);
 
 // Updates need the repository and signing key compiled in (release builds).
 bool updatesEnabled();
