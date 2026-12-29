@@ -113,7 +113,21 @@ void App::shutdown() {
   stopRole();
 }
 
-Fetcher App::fetcher() {
+namespace {
+const char* const kNoTunnel = "the tunnel to the exit node is down"; // the page has its own words for this
+}
+
+bool App::tunnelUp() {
+  std::shared_ptr<Client> c;
+  {
+    std::lock_guard lk(mu_);
+    if (role_ != "client") return true;
+    c = client_;
+  }
+  return c && c->connected();
+}
+
+Fetcher App::fetcher(int waitMs) {
   std::shared_ptr<Client> c;
   {
     std::lock_guard lk(mu_);
@@ -126,17 +140,27 @@ Fetcher App::fetcher() {
   }
   if (!c) return directFetcher();
   // Nothing goes out directly from a client: the exit node downloads for us.
-  return [c](const std::string& url, std::string& body, std::string& err) { return c->fetch(url, body, err); };
+  return [c, waitMs](const std::string& url, std::string& body, std::string& err) {
+    return c->fetch(url, body, err, waitMs);
+  };
 }
 
 bool App::checkUpdates(std::string& err) {
   Release rel;
-  bool ok = latestRelease(fetcher(), rel, err);
+  bool up = tunnelUp(), ok = up && latestRelease(fetcher(30000), rel, err);
+  // A request fails a moment before its connection counts as closed.
+  for (int i = 0; !ok && up && i < 10; i++) {
+    Sleep(50);
+    up = tunnelUp();
+  }
+  noTunnel_ = !up;
+  if (!up) err = kNoTunnel;
   std::lock_guard lk(updMu_);
   if (ok) {
     if (newerVersion(rel.tag, P2PX_VERSION) && rel.tag != latest_.tag)
       logf("p2proxy %s is available (running %s)", rel.tag.c_str(), P2PX_VERSION);
     latest_ = rel;
+    checkedAt_ = unixNow();
     checkErr_.clear();
   } else {
     checkErr_ = err;
@@ -150,14 +174,16 @@ bool App::updateSelf(std::string& err) {
     return false;
   }
   Release rel;
-  bool ok = latestRelease(fetcher(), rel, err);
+  bool ok = tunnelUp();
+  if (!ok) err = kNoTunnel;
+  ok = ok && latestRelease(fetcher(120000), rel, err);
   if (ok && !newerVersion(rel.tag, P2PX_VERSION)) {
     err = std::string("already running the latest version (") + P2PX_VERSION + ")";
     ok = false;
   }
   if (ok) {
     logf("updating to %s", rel.tag.c_str());
-    ok = installRelease(fetcher(), rel, err);
+    ok = installRelease(fetcher(120000), rel, err);
   }
   if (!ok) {
     logf("update failed: %s", err.c_str());
@@ -187,10 +213,10 @@ void App::startUpdateChecks() {
   if (!updatesEnabled()) return;
   std::thread([this] {
     for (int wait = 30; !stopChecks_;) {
-      for (int i = 0; i < wait * 10 && !stopChecks_; i++) Sleep(100);
+      for (int i = 0; i < wait * 10 && !stopChecks_ && !(noTunnel_ && tunnelUp()); i++) Sleep(100);
       if (stopChecks_) break;
       std::string err;
-      // Hourly retries after a failure (e.g. the tunnel was down), else every 6 hours.
+      // Again after 6 hours, or an hour after a failure; if there was no tunnel, as soon as there is one.
       wait = checkUpdates(err) ? 6 * 3600 : 3600;
     }
   }).detach();
@@ -202,7 +228,9 @@ json App::updateState() {
             {"current", P2PX_VERSION},
             {"latest", latest_.tag},
             {"latest_url", latest_.url},
+            {"checked_at", checkedAt_},
             {"check_error", checkErr_},
+            {"no_tunnel", noTunnel_.load()},
             {"updating", updating_.load()}};
   if (auto c = client()) j["node_version"] = c->nodeVersion();
   return j;

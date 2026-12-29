@@ -38,6 +38,7 @@ h2 { font-size: 15px; margin: 0 0 12px; }
 .warn { color: var(--warn); font-size: 13px; margin-top: 10px; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .grow { flex: 1; }
+a { color: var(--accent); }
 button { font: inherit; border: 0; border-radius: 8px; padding: 8px 16px; cursor: pointer;
   background: var(--accent); color: var(--accent-text); font-weight: 600; }
 button.secondary { background: var(--tile); color: var(--text); border: 1px solid var(--line); }
@@ -275,7 +276,8 @@ function newer(a, b) {
   for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
   return false;
 }
-let updBusy = false;
+let updBusy = false, checking = false;
+const updError = e => e === "the tunnel to the exit node is down" ? "隧道没有连上，连上后再试。" : e;
 function renderUpdate(s) {
   const u = s.update || {};
   const client = s.role === "client";
@@ -283,16 +285,19 @@ function renderUpdate(s) {
   $("selfVer").textContent = u.current || "—";
   show("nodeRow", client);
   $("nodeVer").textContent = u.node_version || "未连接";
-  $("checkBtn").disabled = !u.enabled || updBusy;
+  $("checkBtn").disabled = !u.enabled || updBusy || checking;
+  $("checkBtn").textContent = checking ? "正在检查…" : "检查更新";
   if (!u.enabled) $("updLatest").textContent = "这是开发版本，不支持自动更新。";
+  else if (u.no_tunnel) $("updLatest").textContent = "隧道没有连上，现在查不了更新（要通过服务端查询）。连上后会自动检查。";
   else if (u.check_error) $("updLatest").textContent = "检查更新失败：" + u.check_error;
   else if (u.latest) {
     $("updLatest").innerHTML = "";
-    $("updLatest").append("最新版本：", Object.assign(document.createElement("a"), { href: u.latest_url, target: "_blank", textContent: u.latest }));
+    $("updLatest").append("最新版本：", Object.assign(document.createElement("a"), { href: u.latest_url, target: "_blank", textContent: u.latest }),
+      Date.now() / 1000 - u.checked_at < 60 ? "（刚刚检查过）" : "（" + since(u.checked_at) + "前检查过）");
   } else $("updLatest").textContent = client ? "连接服务端后会自动检查更新（通过服务端下载，本机不会直连）。" : "启动后会自动检查更新。";
-  const selfNew = u.enabled && newer(u.latest, u.current);
-  const nodeNew = u.enabled && client && u.node_version && newer(u.latest, u.node_version);
-  for (const [id, can] of [["updSelf", selfNew], ["updNode", nodeNew]]) {
+  for (const [id, ver] of [["updSelf", u.current], ["updNode", client && u.node_version]]) {
+    const can = u.enabled && ver && newer(u.latest, ver);
+    show(id, !!ver && !!u.latest);
     $(id).disabled = !can || updBusy || u.updating;
     $(id).textContent = can ? "更新到 " + u.latest : "已是最新";
   }
@@ -304,7 +309,7 @@ async function runUpdate(path, what) {
   $("updMsg").textContent = "正在下载并校验签名…";
   let r;
   try { r = await api(path, "POST"); } catch { r = { ok: true }; }
-  $("updMsg").textContent = r.ok ? what + "已更新，正在重启…" : "更新失败：" + r.error;
+  $("updMsg").textContent = r.ok ? what + "已更新，正在重启…" : "更新失败：" + updError(r.error);
   setTimeout(() => { updBusy = false; refresh(); }, 6000);
 }
 
@@ -415,9 +420,10 @@ $("switchRole").onclick = async () => {
   await api("/api/role", "POST", { role: st.role === "server" ? "client" : "server" }); refresh();
 };
 $("checkBtn").onclick = async () => {
-  $("checkBtn").disabled = true;
-  const r = await api("/api/update/check", "POST");
-  $("updMsg").textContent = r.ok ? "" : "检查失败：" + r.error;
+  checking = true; render();
+  try { await api("/api/update/check", "POST"); } catch {} // the page shows the outcome from the state
+  checking = false;
+  $("updMsg").textContent = "";
   refresh();
 };
 $("updSelf").onclick = () => runUpdate("/api/update/self", "本机");

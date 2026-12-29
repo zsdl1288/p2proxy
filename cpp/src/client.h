@@ -26,13 +26,15 @@ public:
   void setCc(Cc cc);
   void stop();
   json state();
+  bool connected();
   std::shared_ptr<Stream> open(uint8_t kind, const std::string& target, int waitMs, std::string& err);
 
   bool startSpeedTest();
   json speedState();
 
-  // Downloads a GitHub URL through the exit node (see update.h).
-  bool fetch(const std::string& url, std::string& body, std::string& err);
+  // Downloads a GitHub URL through the exit node (see update.h). Waits up to
+  // waitMs for the tunnel, and as long again for the answer.
+  bool fetch(const std::string& url, std::string& body, std::string& err, int waitMs);
   // Asks the exit node to install the latest release and restart.
   bool updateNode(std::string& err);
   std::string nodeVersion();

@@ -45,7 +45,8 @@ private:
   void save();
   void stopRole();
   std::string subscriptionUrl();
-  Fetcher fetcher();
+  Fetcher fetcher(int waitMs);
+  bool tunnelUp(); // true for an exit node, which needs none
   json updateState();
 
   std::mutex mu_;
@@ -56,7 +57,9 @@ private:
   std::mutex updMu_;
   Release latest_;
   std::string checkErr_;
+  int64_t checkedAt_ = 0; // when GitHub last answered a check
   std::atomic<bool> updating_{false}, stopChecks_{false};
+  std::atomic<bool> noTunnel_{false}; // the last check failed for want of a tunnel; the next comes with the tunnel
   std::function<void()> restartHook_;
 };
 

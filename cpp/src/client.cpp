@@ -435,9 +435,18 @@ std::string Client::nodeVersion() {
   return conn_ ? nodeVersion_ : "";
 }
 
-bool Client::fetch(const std::string& url, std::string& body, std::string& err) {
+bool Client::connected() {
+  std::shared_ptr<Connection> c;
+  {
+    std::lock_guard lk(mu_);
+    c = conn_;
+  }
+  return c && !c->closed();
+}
+
+bool Client::fetch(const std::string& url, std::string& body, std::string& err, int waitMs) {
   // The exit node downloads the whole file before answering.
-  auto st = open(kFetch, url, 120000, err);
+  auto st = open(kFetch, url, waitMs, err);
   if (!st) return false;
   st->finish();
   body.clear();
