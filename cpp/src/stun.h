@@ -72,4 +72,49 @@ private:
 // STUN servers, resolved without the system resolver (see resolveIPv4).
 std::vector<sockaddr_in> stunServers();
 
+// Looks up the STUN servers that TcpProber asks, in the background, so that it
+// need not wait for that: a lookup can take seconds where 1.1.1.1 is blocked.
+void prepareTcpStun();
+
+// The same over TCP, for when a line drops the tunnel's UDP while TCP still
+// gets through (see TcpLink). No router needs to be set up for it: the exit
+// node first sends a connection request of its own to the client's public
+// address, and from then on its routers let the client's in, and nobody
+// else's. That request goes out with a small TTL, enough to pass the routers
+// at home but not to reach the client's, which could answer with a reset.
+// Then the client connects the ordinary way, and that is all the line in
+// between ever sees. Should the exit node's routers not play along, it goes
+// on to connect as well: when the two requests cross, both are answered.
+class TcpProber {
+public:
+  ~TcpProber() { close(); }
+  bool open(const std::optional<PhysIface>& iface, std::string& err); // picks the local port
+  void close();
+
+  // The addresses the peer can reach our port at, from STUN servers: one, or
+  // several behind a NAT that gives each destination another port.
+  std::vector<std::string> gather(int timeoutMs, const std::atomic<bool>& cancel);
+  // If none answered: the public addresses UDP showed, with our own port
+  // number, which most home routers keep.
+  std::vector<std::string> guess(const std::vector<std::string>& udpCands) const;
+
+  // Confirms that the right peer is at the other end of a new connection.
+  using Greet = std::function<bool(SOCKET)>;
+  // Connects to the peer. Returns INVALID_SOCKET if it did not work out in time.
+  SOCKET connect(const std::vector<std::string>& peerCands, int timeoutMs, const std::atomic<bool>& cancel,
+                 const Greet& greet);
+  // Exit node: opens its routers to the client and waits for it to connect.
+  SOCKET accept(const std::vector<std::string>& peerCands, int timeoutMs, const std::atomic<bool>& cancel,
+                const Greet& greet);
+  std::string tried() const; // what came of our connection requests, for the log
+
+private:
+  SOCKET newSocket() const; // non-blocking, on our local port, which they all share
+
+  SOCKET hold_ = INVALID_SOCKET; // to the STUN server; while it is open the routers keep our public port
+  sockaddr_in local_{};
+  int ifIndex_ = -1;
+  int unanswered_ = 0, refused_ = 0, strange_ = 0; // requests of connect(), by what came of them
+};
+
 } // namespace p2px

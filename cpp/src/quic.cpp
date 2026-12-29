@@ -430,7 +430,9 @@ std::shared_ptr<Stream> Connection::openStream(std::string& err) {
   return Stream::open(h_, err);
 }
 
-void Connection::shutdown() { MsQuic->ConnectionShutdown(h_, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0); }
+void Connection::shutdown(bool silent) {
+  MsQuic->ConnectionShutdown(h_, silent ? QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT : QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
+}
 
 bool Connection::waitClosed(int timeoutMs) {
   std::unique_lock lk(mu_);

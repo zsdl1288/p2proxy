@@ -45,6 +45,7 @@ std::string addrStr(const sockaddr_in& a);
 bool parseAddr(const std::string& s, sockaddr_in& out); // "1.2.3.4:5678"
 bool sameAddr(const sockaddr_in& a, const sockaddr_in& b);
 bool isPrivate(const in_addr& a);
+sockaddr_in freeLoopbackPort(); // a UDP port on 127.0.0.1 that nobody uses right now
 
 bool sendAll(SOCKET s, const void* p, size_t n);
 bool recvAll(SOCKET s, void* p, size_t n);

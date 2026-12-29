@@ -88,6 +88,17 @@ bool isPrivate(const in_addr& a) {
   return (v >> 24) == 10 || (v >> 20) == 0xAC1 || (v >> 16) == 0xC0A8;
 }
 
+sockaddr_in freeLoopbackPort() {
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  int len = sizeof a;
+  if (bind(s, (const sockaddr*)&a, sizeof a) == 0) getsockname(s, (sockaddr*)&a, &len);
+  closesocket(s);
+  return a;
+}
+
 bool sendAll(SOCKET s, const void* p, size_t n) {
   auto* b = (const char*)p;
   while (n > 0) {

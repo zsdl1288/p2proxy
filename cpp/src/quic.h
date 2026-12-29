@@ -75,7 +75,7 @@ public:
   static std::shared_ptr<Connection> adopt(HQUIC h, HQUIC cfg, const sockaddr_in& remote, StreamHandler onStream);
 
   std::shared_ptr<Stream> openStream(std::string& err);
-  void shutdown();
+  void shutdown(bool silent = false); // silent: without telling the peer, where nothing gets through anyway
   bool waitClosed(int timeoutMs); // true once closed
   bool closed();
   std::string reason();

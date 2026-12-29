@@ -14,6 +14,8 @@
 
 namespace p2px {
 
+class TcpProber;
+
 // The exit node (B). One per key: at startup it asks whether another exit
 // node already answers on the topic and refuses to run if one does. Any
 // number of clients may connect.
@@ -31,6 +33,10 @@ private:
     std::string name, addr;
     int64_t since = 0;
     std::shared_ptr<Connection> conn;
+    std::string sid;                     // of the offer it came from
+    bool tcp = false;                    // runs over a TCP connection (see TcpLink)
+    std::atomic<bool> moved{false};      // the client has gone on over TCP
+    std::string spare;                   // what it last said about its TCP connection (with mu_)
     std::atomic<int> speedStreams{0};    // speed-test download streams running
     std::atomic<int64_t> speedLogged{0}; // when a speed-test start was last logged
     Cc cc = Cc::Bbr;
@@ -39,9 +45,10 @@ private:
     // round trip and jitter it measures. -1 means unknown.
     std::atomic<double> peerLoss{-1}, peerRtt{-1}, peerJitter{-1};
   };
-  // One client's connection attempt (one signaling offer).
+  // One tunnel a client is about to open: after an offer, or over a TCP connection.
   struct Session {
-    std::string token, name;
+    std::string token, name, sid;
+    std::string tcpPeer; // the client's address, if over TCP
     Cc cc = Cc::Bbr;
     std::mutex mu;
     std::condition_variable cv;
@@ -53,6 +60,12 @@ private:
   void onSignal(const json& m);
   void announce();
   void handleOffer(json m);
+  void serveTcp(std::shared_ptr<TcpProber> tp, std::string name, std::string token, Bytes sid,
+                std::vector<std::string> peers);
+  std::string startOverTcp(class TcpLink& link, const std::string& ask, const std::string& name,
+                           const std::string& token, std::unique_ptr<Listener>& listener,
+                           std::shared_ptr<Session>& sess);
+  void serveSpare(const std::string& ask, const std::string& name, std::shared_ptr<Stream> st);
   bool accept(HQUIC h, const sockaddr_in& remote, std::shared_ptr<Session> sess);
   void serveStream(std::shared_ptr<Session> sess, std::weak_ptr<Client> client, std::shared_ptr<Stream> st);
   void serveUdp(std::shared_ptr<Stream> st);

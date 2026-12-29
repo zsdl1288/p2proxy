@@ -26,6 +26,7 @@ add_executable(p2proxy WIN32
   src/crypto.cpp
   src/netutil.cpp
   src/stun.cpp
+  src/tcplink.cpp
   src/https.cpp
   src/signal.cpp
   src/quic.cpp

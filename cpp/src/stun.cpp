@@ -1,7 +1,11 @@
 #include "stun.h"
 
+#include <algorithm>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <set>
+#include <thread>
 
 #include "crypto.h"
 #include "signal.h"
@@ -28,6 +32,14 @@ constexpr uint64_t kSilenceMs = 35000;   // nothing from the peer for this long:
 // Seconds between checks while waiting: two a minute, so the tunnel returns
 // soon after the line lets go; fewer once that has taken a long time.
 constexpr int kGapSecs[] = {10, 15, 20, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 45, 45, 45, 45, 60};
+// If the exit node is not heard at all on a path just opened, the line cut it
+// off right after the punching packets, and it takes a new path to get through
+// later (see cutPauseMs in client.cpp): give up after this long.
+constexpr uint64_t kNothingMs = 6000;
+
+// TTL of the exit node's own connection requests (see TcpProber). Its routers
+// are one or two hops away; another country's are more than ten.
+constexpr DWORD kKnockTtl = 8;
 
 void put16(uint8_t* p, uint16_t v) {
   p[0] = uint8_t(v >> 8);
@@ -276,7 +288,8 @@ Prober::Line Prober::awaitLine(const sockaddr_in& peer, const Bytes& sid, uint64
         why = Line::Stopped;
         return false;
       }
-      if (msNow() - lastHeard > kSilenceMs || msNow() > deadlineMs) return false;
+      // (With holdMs the exit node is still busy with the try before, and silent.)
+      if (msNow() - lastHeard > (heard || holdMs ? kSilenceMs : kNothingMs) || msNow() > deadlineMs) return false;
       if (msNow() - lastPing >= kKeepAliveMs) {
         lastPing = msNow();
         sendTo(peer, linePacket(kRound, sid, {round, seen}));
@@ -405,9 +418,12 @@ Prober::Line Prober::serveLine(const sockaddr_in& peer, const Bytes& sid, uint64
   return Line::Stopped;
 }
 
-std::vector<sockaddr_in> stunServers() {
+namespace {
+
+using ServerList = std::vector<std::pair<const char*, uint16_t>>;
+
+std::vector<sockaddr_in> resolveServers(const ServerList& list) {
   std::vector<sockaddr_in> out;
-  const std::pair<const char*, uint16_t> list[] = {{"stun.cloudflare.com", 3478}, {"stun.l.google.com", 19302}};
   for (auto& [host, port] : list) {
     auto ips = resolveIPv4(host);
     if (ips.empty()) continue;
@@ -418,6 +434,281 @@ std::vector<sockaddr_in> stunServers() {
     out.push_back(a);
   }
   return out;
+}
+
+// STUN servers that answer over TCP; all of them can be reached from mainland China.
+const ServerList kTcpStun = {{"turn.cloudflare.com", 3478}, {"stun.nextcloud.com", 443}, {"global.turn.twilio.com", 3478}};
+
+// Their addresses, looked up again after an hour. Never freed: a lookup may outlast main().
+struct TcpStun {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<sockaddr_in> list;
+  uint64_t at = 0;
+  bool busy = false;
+};
+TcpStun& tcpStun() {
+  static auto* t = new TcpStun;
+  return *t;
+}
+
+std::vector<sockaddr_in> tcpStunServers(int waitMs) {
+  auto& t = tcpStun();
+  std::unique_lock lk(t.mu);
+  if (!t.busy && (t.list.empty() || msNow() - t.at > 3600000)) {
+    t.busy = true;
+    std::thread([&t] {
+      std::vector<std::vector<sockaddr_in>> found(kTcpStun.size());
+      std::vector<std::thread> asks;
+      for (size_t i = 0; i < found.size(); i++) asks.emplace_back([&, i] { found[i] = resolveServers({kTcpStun[i]}); });
+      for (auto& a : asks) a.join();
+      std::vector<sockaddr_in> list;
+      for (auto& f : found) list.insert(list.end(), f.begin(), f.end());
+      std::lock_guard lk(t.mu);
+      if (!list.empty()) {
+        t.list = std::move(list);
+        t.at = msNow();
+      }
+      t.busy = false;
+      t.cv.notify_all();
+    }).detach();
+  }
+  if (t.list.empty() && waitMs > 0) t.cv.wait_for(lk, std::chrono::milliseconds(waitMs), [&] { return !t.busy; });
+  return t.list;
+}
+
+std::vector<sockaddr_in> parseAddrs(const std::vector<std::string>& list) {
+  std::vector<sockaddr_in> out;
+  sockaddr_in a{};
+  for (auto& s : list)
+    if (parseAddr(s, a)) out.push_back(a);
+  return out;
+}
+
+void setBlocking(SOCKET s) {
+  u_long off = 0;
+  ioctlsocket(s, FIONBIO, &off);
+}
+
+} // namespace
+
+std::vector<sockaddr_in> stunServers() {
+  return resolveServers({{"stun.cloudflare.com", 3478}, {"stun.l.google.com", 19302}});
+}
+
+void prepareTcpStun() { tcpStunServers(0); }
+
+// ---- TcpProber ----
+
+bool TcpProber::open(const std::optional<PhysIface>& iface, std::string& err) {
+  close();
+  local_ = {};
+  local_.sin_family = AF_INET;
+  ifIndex_ = -1;
+  if (iface) {
+    local_.sin_addr = iface->ip; // bound to the physical address: bypasses a TUN
+    ifIndex_ = iface->index;
+  }
+  hold_ = newSocket(); // on a port of Windows' choice, which it keeps for us until gather()
+  int len = sizeof local_;
+  if (hold_ == INVALID_SOCKET || getsockname(hold_, (sockaddr*)&local_, &len) != 0) {
+    err = "cannot open a TCP port";
+    close();
+    return false;
+  }
+  return true;
+}
+
+void TcpProber::close() {
+  if (hold_ != INVALID_SOCKET) closesocket(hold_);
+  hold_ = INVALID_SOCKET;
+}
+
+SOCKET TcpProber::newSocket() const {
+  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == INVALID_SOCKET) return s;
+  BOOL on = TRUE;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof on); // several sockets on one port
+  bindToInterface(s, ifIndex_);
+  u_long nb = 1;
+  ioctlsocket(s, FIONBIO, &nb);
+  if (bind(s, (const sockaddr*)&local_, sizeof local_) == 0) return s;
+  closesocket(s);
+  return INVALID_SOCKET;
+}
+
+std::vector<std::string> TcpProber::gather(int timeoutMs, const std::atomic<bool>& cancel) {
+  struct Ask {
+    SOCKET s;
+    Bytes tx, rx;
+    bool sent = false;
+  };
+  std::vector<Ask> asks;
+  uint64_t deadline = msNow() + timeoutMs;
+  for (auto& srv : tcpStunServers(timeoutMs)) {
+    SOCKET s = newSocket();
+    if (s == INVALID_SOCKET) continue;
+    ::connect(s, (const sockaddr*)&srv, sizeof srv); // does not wait
+    asks.push_back({s, randomBytes(12)});
+  }
+  std::vector<std::string> out;
+  int answers = 0;
+  while (answers < 2 && !asks.empty() && !cancel && msNow() < deadline) {
+    fd_set r, w, x;
+    FD_ZERO(&r);
+    FD_ZERO(&w);
+    FD_ZERO(&x);
+    for (auto& a : asks) {
+      FD_SET(a.s, a.sent ? &r : &w);
+      FD_SET(a.s, &x);
+    }
+    timeval tv{0, 50000};
+    if (select(0, &r, &w, &x, &tv) <= 0) continue;
+    for (size_t i = 0; i < asks.size();) {
+      Ask& a = asks[i];
+      bool dead = FD_ISSET(a.s, &x);
+      if (!dead && FD_ISSET(a.s, &w)) {
+        uint8_t req[20] = {};
+        put16(req, 0x0001);
+        put32(req + 4, kMagic);
+        memcpy(req + 8, a.tx.data(), 12);
+        a.sent = true;
+        dead = send(a.s, (const char*)req, sizeof req, 0) != sizeof req;
+      } else if (!dead && FD_ISSET(a.s, &r)) {
+        uint8_t buf[1024];
+        int n = recv(a.s, (char*)buf, sizeof buf, 0);
+        sockaddr_in m{};
+        if (n > 0) a.rx.insert(a.rx.end(), buf, buf + n);
+        dead = n <= 0 || a.rx.size() > 4096;
+        if (n > 0 && parseStun(a.rx.data(), (int)a.rx.size(), a.tx.data(), m)) {
+          // The first one stays open: it keeps the mapping. A second shows
+          // whether other destinations see the same; it gets a moment.
+          if (std::string at = addrStr(m); std::find(out.begin(), out.end(), at) == out.end()) out.push_back(at);
+          dead = answers++ > 0;
+          deadline = std::min(deadline, msNow() + 400);
+          if (!dead) {
+            close();
+            hold_ = a.s;
+            asks.erase(asks.begin() + i);
+            continue;
+          }
+        }
+      }
+      if (dead) {
+        closesocket(a.s);
+        asks.erase(asks.begin() + i);
+      } else {
+        i++;
+      }
+    }
+  }
+  for (auto& a : asks) closesocket(a.s);
+  return out;
+}
+
+std::vector<std::string> TcpProber::guess(const std::vector<std::string>& udpCands) const {
+  std::vector<std::string> out;
+  for (auto a : parseAddrs(udpCands)) {
+    a.sin_port = local_.sin_port;
+    if (std::string s = addrStr(a); !isPrivate(a.sin_addr) && std::find(out.begin(), out.end(), s) == out.end())
+      out.push_back(s);
+  }
+  return out;
+}
+
+SOCKET TcpProber::connect(const std::vector<std::string>& peerCands, int timeoutMs, const std::atomic<bool>& cancel,
+                          const Greet& greet) {
+  auto peers = parseAddrs(peerCands);
+  uint64_t deadline = msNow() + timeoutMs;
+  while (!cancel && msNow() < deadline) {
+    std::vector<SOCKET> tries;
+    for (auto& p : peers) {
+      SOCKET s = newSocket();
+      if (s == INVALID_SOCKET) continue;
+      ::connect(s, (const sockaddr*)&p, sizeof p); // does not wait
+      tries.push_back(s);
+    }
+    // Windows repeats the request after a second; after three, start over.
+    SOCKET up = INVALID_SOCKET;
+    for (uint64_t began = msNow(); up == INVALID_SOCKET && !tries.empty() && !cancel && msNow() - began < 3000;) {
+      fd_set w, x;
+      FD_ZERO(&w);
+      FD_ZERO(&x);
+      for (SOCKET s : tries) {
+        FD_SET(s, &w);
+        FD_SET(s, &x);
+      }
+      timeval tv{0, 50000};
+      if (select(0, nullptr, &w, &x, &tv) <= 0) continue;
+      for (size_t i = 0; i < tries.size();) {
+        SOCKET s = tries[i];
+        bool no = FD_ISSET(s, &x), yes = !no && up == INVALID_SOCKET && FD_ISSET(s, &w);
+        if (yes) up = s;
+        if (no) {
+          closesocket(s);
+          refused_++;
+        }
+        if (yes || no) tries.erase(tries.begin() + i);
+        else i++;
+      }
+    }
+    if (up == INVALID_SOCKET) unanswered_ += (int)tries.size();
+    for (SOCKET s : tries) closesocket(s);
+    if (up != INVALID_SOCKET) {
+      setBlocking(up);
+      if (greet(up)) return up;
+      closesocket(up);
+      strange_++;
+    }
+    for (int i = 0; i < 6 && !cancel; i++) Sleep(50);
+  }
+  return INVALID_SOCKET;
+}
+
+SOCKET TcpProber::accept(const std::vector<std::string>& peerCands, int timeoutMs, const std::atomic<bool>& cancel,
+                         const Greet& greet) {
+  SOCKET l = newSocket();
+  if (l == INVALID_SOCKET || listen(l, 4) != 0) {
+    if (l != INVALID_SOCKET) closesocket(l);
+    return INVALID_SOCKET;
+  }
+  auto peers = parseAddrs(peerCands);
+  SOCKET found = INVALID_SOCKET;
+  uint64_t start = msNow(), knocked = 0;
+  while (found == INVALID_SOCKET && !cancel && msNow() - start < (uint64_t)timeoutMs) {
+    if (!knocked || msNow() - knocked >= 1000) {
+      knocked = msNow();
+      std::vector<SOCKET> knocks;
+      for (auto& p : peers) {
+        SOCKET k = newSocket();
+        if (k == INVALID_SOCKET) continue;
+        setsockopt(k, IPPROTO_IP, IP_TTL, (const char*)&kKnockTtl, sizeof kKnockTtl);
+        ::connect(k, (const sockaddr*)&p, sizeof p); // does not wait
+        knocks.push_back(k);
+      }
+      // The request is out; closing the socket now sends nothing more, and
+      // the client's request will find the listener.
+      Sleep(20);
+      for (SOCKET k : knocks) closesocket(k);
+    }
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(l, &r);
+    timeval tv{0, 50000};
+    if (select(0, &r, nullptr, nullptr, &tv) != 1) continue;
+    SOCKET s = ::accept(l, nullptr, nullptr);
+    if (s == INVALID_SOCKET) continue;
+    setBlocking(s); // (it came non-blocking, like the listener)
+    if (greet(s)) found = s;
+    else closesocket(s);
+  }
+  closesocket(l);
+  return found;
+}
+
+std::string TcpProber::tried() const {
+  return "connection requests: " + std::to_string(unanswered_) + " unanswered, " + std::to_string(refused_) +
+         " refused, " + std::to_string(strange_) + " answered by something else";
 }
 
 } // namespace p2px

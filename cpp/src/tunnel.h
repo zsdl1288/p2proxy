@@ -19,6 +19,8 @@ enum Kind : uint8_t {
   kUpdate = 8,      // the server installs the latest release, answers, then restarts
   kStats = 9,       // every 2 s: target is the client's link stats as JSON, the reply the server's;
                     // its round trip is also the client's latency sample
+  kSpare = 10,      // the client wants a TCP connection next to the tunnel (see TcpLink); target and
+                    // reply are JSON, with what an offer and its answer say about it
   kHello = 16,    // first stream: target is "<session token>\n<client name>"
 };
 

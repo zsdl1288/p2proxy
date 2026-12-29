@@ -330,7 +330,7 @@ function renderServer(s) {
   $("sClients").innerHTML = cs.length ? "" : '<tr><td colspan="7" class="muted">还没有客户端连接</td></tr>';
   for (const c of cs) {
     const tr = document.createElement("tr");
-    const cells = [c.name, c.addr, since(c.since), rttJitter(c.rtt_ms, c.jitter_ms), null, ccLabel(c.cc),
+    const cells = [c.name, c.addr + (c.tcp ? " · TCP" : ""), since(c.since), rttJitter(c.rtt_ms, c.jitter_ms), null, ccLabel(c.cc),
       bytes(c.sent) + " / " + bytes(c.received)];
     cells.forEach((t, i) => {
       const td = document.createElement("td");
@@ -351,8 +351,12 @@ function renderClient(s) {
   if (needKey) return;
   const c = s.client || {};
   $("cDot").className = "dot " + (c.connected ? "ok" : s.role_error ? "bad" : "wait");
-  $("cState").textContent = s.role_error ? "客户端无法启动" : c.connected ? "已连接，正在通过服务端上网" : "正在连接服务端…（此时无法上网，不会直连）";
-  $("cRemote").textContent = c.remote || "—";
+  const rest = c.retry_at ? Math.max(0, Math.round(c.retry_at - Date.now() / 1000)) : null;
+  $("cState").textContent = s.role_error ? "客户端无法启动"
+    : c.connected ? "已连接，正在通过服务端上网" + (c.tcp ? "（线路不放行 UDP，暂时走 TCP）" : "")
+    : rest !== null ? "线路掐断了连接，一般几分钟后自己恢复；" + rest + " 秒后再试（此时无法上网，不会直连）"
+    : "正在连接服务端…（此时无法上网，不会直连）";
+  $("cRemote").textContent = c.remote ? c.remote + (c.tcp ? " · TCP" : c.spare ? " · TCP 备用就绪" : "") : "—";
   $("cRtt").textContent = c.connected ? rttJitter(c.rtt_ms, c.jitter_ms) : "—";
   $("cLossDown").innerHTML = c.connected ? (c.loss_down_pct === null || c.loss_down_pct === undefined
     ? '<span class="muted">流量太少或服务端较旧</span>' : lossHtml(c.loss_down_pct)) : "—";

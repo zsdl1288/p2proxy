@@ -5,6 +5,7 @@
 
 #include "dial.h"
 #include "stun.h"
+#include "tcplink.h"
 #include "update.h"
 
 namespace p2px {
@@ -62,6 +63,7 @@ void Server::announce() {
     logf("refusing to start: %s", error_.c_str());
     return;
   }
+  prepareTcpStun();
   stun_ = stunServers();
   {
     Prober p;
@@ -110,23 +112,44 @@ void Server::handleOffer(json m) {
   std::string sid = m.value("s", ""), name = m.value("name", "client");
   Bytes sidBytes;
   if (!unhex(sid, sidBytes) || sidBytes.size() != 16) return;
-  auto peerCands = m.value("c", std::vector<std::string>{});
-  logf("%s is connecting from %zu address(es)", name.c_str(), peerCands.size());
+  auto peerCands = m.value("c", std::vector<std::string>{}), peerTcp = m.value("tc", std::vector<std::string>{});
+  const bool udp = !peerCands.empty(); // else it wants TCP only: the line drops its UDP right now
+  logf("%s is connecting from %zu address(es)%s", name.c_str(), udp ? peerCands.size() : peerTcp.size(),
+       udp ? "" : ", over TCP only");
 
   std::string err;
+  auto iface = physicalInterface();
   Prober p;
-  if (!p.open(physicalInterface(), err)) {
+  if (udp && !p.open(iface, err)) {
     logf("%s: %s", name.c_str(), err.c_str());
     return;
   }
+  auto tp = std::make_shared<TcpProber>();
+  std::vector<std::string> mine, mineTcp;
+  std::thread asking;
+  const bool tcp = !peerTcp.empty() && tp->open(iface, err);
+  if (tcp) asking = std::thread([&] { mineTcp = tp->gather(1500, stopping_); });
   if (stun_.empty()) stun_ = stunServers();
   bool sym = false;
-  auto mine = p.gather(stun_, sym);
-  // "lc": we can do the line check (see Prober); it runs if the client's offer says the same.
-  if (!sig_->publish({{"t", "answer"}, {"s", sid}, {"c", mine}, {"fp", cert_.fingerprint}, {"lc", 1}}, err)) {
+  if (udp) mine = p.gather(stun_, sym);
+  if (asking.joinable()) asking.join();
+  if (tcp && mineTcp.empty()) {
+    std::lock_guard lk(mu_);
+    mineTcp = tp->guess(udp ? mine : cands_);
+  }
+  // "lc": we can do the line check (see Prober); it runs if the client's offer
+  // says the same. "tc": where to reach us over TCP, if the offer asks.
+  json answer = {{"t", "answer"}, {"s", sid}, {"c", mine}, {"fp", cert_.fingerprint}, {"lc", 1}};
+  if (!mineTcp.empty()) answer["tc"] = mineTcp;
+  if (!sig_->publish(answer, err)) {
     logf("%s: could not answer: %s", name.c_str(), err.c_str());
     return;
   }
+  if (!mineTcp.empty())
+    std::thread([self = shared_from_this(), tp, name, token = m.value("tok", ""), sidBytes, peerTcp] {
+      self->serveTcp(tp, name, token, sidBytes, peerTcp);
+    }).detach();
+  if (!udp) return;
   auto peer = p.punch(peerCands, sidBytes, 12000, stopping_);
   if (!peer) {
     logf("%s: no direct path (hole punching failed)", name.c_str());
@@ -153,6 +176,7 @@ void Server::handleOffer(json m) {
     sess->token = m.value("tok", "");
     sess->cc = parseCc(m.value("cc", "bbr")); // older clients send none: BBR
     sess->name = name;
+    sess->sid = sid;
     auto listener = Listener::start(
         local,
         [weak, sess](HQUIC h, const sockaddr_in& remote) {
@@ -194,6 +218,121 @@ void Server::handleOffer(json m) {
   }
 }
 
+// Opens a TCP connection to the client next to the tunnel's UDP path, and
+// carries its tunnels whenever it asks for one (see TcpLink). Runs until that
+// connection ends.
+void Server::serveTcp(std::shared_ptr<TcpProber> tp, std::string name, std::string token, Bytes sid,
+                      std::vector<std::string> peers) {
+  auto greet = [&](SOCKET s) { return TcpLink::greetClient(s, sid); };
+  SOCKET s = tp->accept(peers, 8000, stopping_, greet);
+  const bool came = s != INVALID_SOCKET;
+  if (!came) s = tp->connect(peers, 8000, stopping_, greet);
+  tp->close();
+  if (s == INVALID_SOCKET) {
+    if (!stopping_) logf("%s: no TCP connection; its request did not reach us, and our %s", name.c_str(), tp->tried().c_str());
+    return;
+  }
+  // The tunnel it asked for last. (These outlive the link, whose threads use them.)
+  std::unique_ptr<Listener> listener;
+  std::shared_ptr<Session> sess;
+  auto link = TcpLink::start(s, [&](TcpLink& l, const std::string& ask) {
+    return startOverTcp(l, ask, name, token, listener, sess);
+  });
+  if (!link) return;
+  uint64_t began = msNow();
+  logf("%s: a TCP connection is open too, from %s%s", name.c_str(), link->peer().c_str(), came ? "" : " (we connected)");
+  while (!stopping_ && !link->waitClosed(500)) {
+  }
+  link->close("the exit node stops");
+  if (!stopping_)
+    logf("%s: the TCP connection ended after %llu min: %s", name.c_str(), (unsigned long long)((msNow() - began) / 60000),
+         link->reason().c_str());
+  link.reset(); // its threads are gone
+  if (sess)
+    if (auto c = sess->conn.lock()) c->shutdown(true); // nothing carries it any more
+}
+
+// The client wants a tunnel over its TCP connection: gets ready for it.
+std::string Server::startOverTcp(TcpLink& link, const std::string& ask, const std::string& name,
+                                 const std::string& token, std::unique_ptr<Listener>& listener,
+                                 std::shared_ptr<Session>& sess) {
+  std::string cc, old, err;
+  try {
+    json r = json::parse(ask);
+    cc = r.value("cc", "bbr");
+    old = r.value("old", "");
+  } catch (...) {
+    return "bad request";
+  }
+  if (stopping_) return "the exit node is stopping";
+  // Drop the tunnel that this one replaces, without a word to the client,
+  // which no longer listens there.
+  std::vector<std::shared_ptr<Connection>> drop;
+  if (sess)
+    if (auto c = sess->conn.lock()) drop.push_back(c);
+  {
+    std::lock_guard lk(mu_);
+    for (auto& c : clients_) {
+      if (old.empty() || c->sid != old || c->tcp) continue;
+      c->moved = true;
+      drop.push_back(c->conn);
+    }
+  }
+  for (auto& c : drop) c->shutdown(true);
+
+  sess = std::make_shared<Session>();
+  sess->token = token;
+  sess->name = name;
+  sess->cc = parseCc(cc);
+  sess->tcpPeer = link.peer();
+  sockaddr_in local = freeLoopbackPort();
+  std::weak_ptr<Server> weak = shared_from_this();
+  listener.reset();
+  listener = Listener::start(
+      local,
+      [weak, sess = sess](HQUIC h, const sockaddr_in& remote) {
+        auto s = weak.lock();
+        return s && s->accept(h, remote, sess);
+      },
+      err);
+  if (!listener) return err;
+  link.carry(local);
+  return "";
+}
+
+// A client whose tunnel runs over UDP wants a TCP connection next to it: the
+// one it had is gone, or never opened.
+void Server::serveSpare(const std::string& ask, const std::string& name, std::shared_ptr<Stream> st) {
+  std::string token, err;
+  std::vector<std::string> peers, mine;
+  Bytes sid;
+  try {
+    json r = json::parse(ask);
+    token = r.value("tok", "");
+    peers = r.value("tc", std::vector<std::string>{});
+    if (!unhex(r.value("s", std::string()), sid) || sid.size() != 16 || token.empty() || peers.empty()) err = "bad request";
+  } catch (...) {
+    err = "bad request";
+  }
+  auto tp = std::make_shared<TcpProber>();
+  if (err.empty() && tp->open(physicalInterface(), err)) {
+    mine = tp->gather(3000, stopping_);
+    std::lock_guard lk(mu_);
+    if (mine.empty()) mine = tp->guess(cands_);
+  }
+  if (err.empty() && mine.empty()) err = "no usable network address";
+  writeStatus(*st, err);
+  if (err.empty()) {
+    std::string s = json({{"tc", mine}}).dump();
+    st->write(s.data(), s.size());
+  }
+  st->finish();
+  if (err.empty())
+    std::thread([self = shared_from_this(), tp, name, token, sid, peers] {
+      self->serveTcp(tp, name, token, sid, peers);
+    }).detach();
+}
+
 bool Server::accept(HQUIC h, const sockaddr_in& remote, std::shared_ptr<Session> sess) {
   {
     std::lock_guard lk(sess->mu);
@@ -202,7 +341,9 @@ bool Server::accept(HQUIC h, const sockaddr_in& remote, std::shared_ptr<Session>
   }
   auto client = std::make_shared<Client>();
   client->name = sess->name;
-  client->addr = addrStr(remote);
+  client->sid = sess->sid;
+  client->tcp = !sess->tcpPeer.empty();
+  client->addr = client->tcp ? sess->tcpPeer : addrStr(remote);
   std::weak_ptr<Server> weak = shared_from_this();
   std::weak_ptr<Client> wc = client;
   client->cc = sess->cc;
@@ -241,7 +382,7 @@ void Server::watch(std::shared_ptr<Client> c) {
     std::lock_guard lk(mu_);
     clients_.push_back(c);
   }
-  logf("%s connected from %s (%s)", c->name.c_str(), c->addr.c_str(), ccName(c->cc));
+  logf("%s connected from %s (%s%s)", c->name.c_str(), c->addr.c_str(), ccName(c->cc), c->tcp ? ", over TCP" : "");
   // Sample what we send to this client, for its loss rate. Also keep two
   // minutes of byte counts: how busy the tunnel was just before it dropped
   // tells a line that cuts heavy traffic from one that simply fails.
@@ -275,7 +416,9 @@ void Server::watch(std::shared_ptr<Client> c) {
                (unsigned long long)((to.ms - from.ms) / 1000), (to.sent - from.sent) / 1e6, (to.recv - from.recv) / 1e6);
     busy = b;
   }
-  logf("%s disconnected: %s%s", c->name.c_str(), c->conn->reason().c_str(), busy.c_str());
+  logf("%s%s: %s%s", c->name.c_str(), c->tcp ? " (over TCP) disconnected" : c->moved ? "" : " disconnected",
+       c->moved ? "nothing got through over UDP any more, so its tunnel moves to TCP" : c->conn->reason().c_str(),
+       busy.c_str());
   std::lock_guard lk(mu_);
   std::erase(clients_, c);
 }
@@ -411,6 +554,11 @@ void Server::serveStream(std::shared_ptr<Session> sess, std::weak_ptr<Client> wc
         c->peerLoss = num("loss");
         c->peerRtt = num("rtt");
         c->peerJitter = num("jitter");
+        if (std::string spare = r.value("tcp", ""); !spare.empty()) {
+          std::lock_guard lk(mu_);
+          if (spare != c->spare) logf("%s says: %s", c->name.c_str(), spare.c_str());
+          c->spare = spare;
+        }
       } catch (...) {
       }
       if (double l = c->meter.lossPct(); l >= 0) reply["loss"] = l;
@@ -437,6 +585,12 @@ void Server::serveStream(std::shared_ptr<Session> sess, std::weak_ptr<Client> wc
   case kSpeedUp:
     serveSpeedUp(st);
     return;
+  case kSpare: {
+    std::string name = "client";
+    if (auto c = wc.lock()) name = c->name;
+    serveSpare(target, name, st);
+    return;
+  }
   default:
     writeStatus(*st, "unknown request; is the exit node older than the client?");
     st->finish();
@@ -521,6 +675,7 @@ json Server::state() {
     auto s = c->conn->stats();
     cs.push_back({{"name", c->name},
                   {"addr", c->addr},
+                  {"tcp", c->tcp},
                   {"since", c->since},
                   {"rtt_ms", c->peerRtt >= 0 ? c->peerRtt.load() : s.Rtt / 1000.0},
                   {"jitter_ms", orNull(c->peerJitter)},
