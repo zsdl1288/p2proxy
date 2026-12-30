@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <deque>
+#include <fstream>
 
 #include "stun.h"
 
@@ -37,9 +38,24 @@ int cutPauseMs(uint64_t age) {
 // over TCP, to tell a line that drops UDP from a network that is down, and if
 // that does answer and UDP stays silent, it moves.
 constexpr uint64_t kAskMs = 4000, kSilentMs = 8000;
-// It moves back after a while, since UDP is the faster way. Each time the line
-// drops it again it stays twice as long, up to an hour.
+// It moves back after a while, since UDP copes better with lost packets. If the
+// line does not let UDP through yet, the next try comes later each time.
 constexpr uint64_t kMinUdpRestMs = 10 * 60000, kMaxUdpRestMs = 60 * 60000;
+// But every drop breaks all open connections, and some lines never stop. One
+// user's line dropped UDP 24 times in 26 hours, after half an hour of use on
+// average, while TCP broke once in 20 hours of use and was as fast. So when
+// the line drops UDP twice within kOftenMs, the tunnel prefers TCP: it stays
+// there as long as that works, and UDP only fills in while there is no TCP
+// connection. After a week without such a drop UDP gets another chance.
+constexpr uint64_t kOftenMs = 6 * 3600000ull;
+constexpr int64_t kPreferTcpSecs = 7 * 24 * 3600;
+// To go to TCP while UDP still works, that connection must have lasted this long.
+constexpr uint64_t kSettledMs = 60000;
+// TCP is no better than UDP if it breaks before this, or if most answers of
+// the exit node take longer than kLateMs, on average over kLateSpanMs. Then
+// the tunnel goes back to it only when the line drops UDP again.
+constexpr uint64_t kGoodTcpMs = 3600000;
+constexpr double kLateMs = 3000, kLateSpanMs = 240000;
 // Minutes between tries to open the TCP connection when it is missing.
 constexpr int kSpareGapMin[] = {5, 15, 30, 60};
 
@@ -48,6 +64,13 @@ uint32_t networkIp() {
   auto i = physicalInterface();
   return i ? i->ip.s_addr : 0;
 }
+
+// The same without its last part, which the router may change at any time.
+uint32_t networkId() { return networkIp() & htonl(0xffffff00); }
+
+// What we know about the line outlives the program. Otherwise it would cost
+// two dropped tunnels after every start to find out again.
+std::wstring linePath() { return appDataDir() + L"\\line.json"; }
 
 // Reads a short reply up to the end of the stream. A stream that does not
 // end in time is aborted, so it does not stay open.
@@ -85,6 +108,7 @@ bool Client::start(const std::string& key, uint16_t socksPort, Cc cc, std::strin
         return c->open(kind, target, 15000, e);
       }, err))
     return false;
+  loadLine();
   prepareTcpStun();
   sig_ = std::make_unique<Signaler>(*keys_);
   // Always subscribed: answers arrive here, and so does the exit node's
@@ -135,6 +159,8 @@ void Client::statsLoop() {
   // Stream data only: acknowledgements and other upkeep keep arriving (about
   // 150 KB per 30 s in a test) even when no stream moves.
   std::deque<std::pair<uint64_t, uint64_t>> misses;
+  double late = 0; // how much of the time the answers have been late lately, 0 to 1
+  uint64_t lateAt = 0;
   std::string told; // what the exit node knows about our TCP connection
   while (!stopping_) {
     for (int i = 0; i < 20 && !stopping_; i++) Sleep(100);
@@ -151,6 +177,8 @@ void Client::statsLoop() {
       peerLoss_ = -1;
       last = c;
       misses.clear();
+      late = 0;
+      lateAt = msNow();
     }
     auto s = c->stats();
     meter_.addCounters(s.SendTotalPackets, lostPackets(s.SendSuspectedLostPackets, s.SendSpuriousLostPackets));
@@ -167,7 +195,14 @@ void Client::statsLoop() {
     QueryPerformanceCounter(&t1);
     double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
     // Any answer, even "unknown request" from an older exit node, took one round trip.
-    if (st || err.rfind("exit node: ", 0) == 0) {
+    const bool answered = st || err.rfind("exit node: ", 0) == 0;
+    if (answered || !c->closed()) {
+      const uint64_t now = msNow();
+      late += ((answered && ms < kLateMs ? 0 : 1) - late) * std::min(1.0, (now - lateAt) / kLateSpanMs);
+      lateAt = now;
+      slow_ = late > 0.5 ? c.get() : nullptr;
+    }
+    if (answered) {
       meter_.addRtt(ms);
       misses.clear();
     } else if (!c->closed()) {
@@ -297,17 +332,51 @@ void Client::pause(int ms, Wait what) {
 
 // Whether to do without UDP right now, because the line dropped a tunnel over it.
 bool Client::udpRests() {
-  if (msNow() >= udpRestUntil_) return false;
-  uint32_t net = networkIp();
-  if (!net || net == udpRestNet_) return true;
-  udpRestUntil_ = udpRestMs_ = 0; // another network is another line
-  return false;
+  if (uint32_t net = networkId(); net && net != lineNet_) { // another network is another line
+    lineNet_ = net;
+    udpRestUntil_ = udpRestMs_ = droppedMs_ = 0;
+    preferTcp(false);
+  }
+  return msNow() < udpRestUntil_;
 }
 
 void Client::restUdp() {
   udpRestMs_ = std::clamp(udpRestMs_ * 2, kMinUdpRestMs, kMaxUdpRestMs);
   udpRestUntil_ = msNow() + udpRestMs_;
-  udpRestNet_ = networkIp();
+}
+
+// The line dropped a tunnel over UDP, or did not let one start.
+void Client::udpDropped() {
+  const uint64_t now = msNow();
+  const bool often = droppedMs_ && now - droppedMs_ < kOftenMs;
+  if (often && !prefersTcp())
+    logf("the line has dropped UDP twice within %d hours; from now on the tunnel stays on TCP as long as that works",
+         (int)(kOftenMs / 3600000));
+  if (often || prefersTcp()) preferTcp(true);
+  tcpBad_ = false;
+  droppedMs_ = now;
+  udpRestMs_ = 0;
+  restUdp();
+}
+
+bool Client::prefersTcp() const { return unixNow() < tcpUntil_; }
+
+void Client::preferTcp(bool on) {
+  if (!on && !tcpUntil_) return;
+  tcpUntil_ = on ? unixNow() + kPreferTcpSecs : 0;
+  std::ofstream f(linePath(), std::ios::trunc);
+  f << json({{"net", lineNet_}, {"tcp_until", tcpUntil_.load()}}).dump();
+}
+
+void Client::loadLine() {
+  std::ifstream f(linePath());
+  if (!f) return;
+  try {
+    json j = json::parse(f);
+    lineNet_ = j.value("net", 0u);
+    tcpUntil_ = j.value("tcp_until", (int64_t)0);
+  } catch (...) {
+  }
 }
 
 void Client::maintain() {
@@ -351,8 +420,9 @@ void Client::maintain() {
   spare.swap(spare_); // (goes after the lock)
 }
 
-// Runs a new tunnel, moves it to TCP when the line drops UDP, and back later.
-// Returns when it is down and there is nothing to move to.
+// Runs a new tunnel, moves it to TCP when the line drops UDP, and back later
+// unless the line does so often. Returns when it is down and there is nothing
+// to move to.
 void Client::serve(std::shared_ptr<Connection> c) {
   while (c) {
     bool tcp;
@@ -385,13 +455,16 @@ void Client::serve(std::shared_ptr<Connection> c) {
         if (!link) {
           why = "the TCP connection it ran over is gone";
           c->shutdown(true);
-        } else if (!udpRests() && offerWaitMs() == 0) {
+        } else if (!udpRests() && (!prefersTcp() || slow_ == c.get()) && offerWaitMs() == 0) {
+          const bool prefers = prefersTcp();
+          if (prefers) logf("the tunnel over TCP has answered late for minutes; trying UDP");
           std::string err;
           if (next = connectOnce(Try::Udp, err); !next && !stopping_ && !c->closed()) {
             restUdp();
             logf("UDP does not work yet (%s); staying on TCP, next try in %llu min", err.c_str(),
                  (unsigned long long)(udpRestMs_ / 60000));
           }
+          if (next && prefers) tcpBad_ = true;
         }
         continue;
       }
@@ -415,6 +488,13 @@ void Client::serve(std::shared_ptr<Connection> c) {
       if (link) {
         if (link != known) logf("a TCP connection to the exit node is open too; the tunnel moves there if the line drops UDP");
         known = link;
+        if (prefersTcp() && !tcpBad_ && now - spare->since >= kSettledMs) {
+          std::string err;
+          if (next = connectTcp(*spare, 0, err, true); !next && !stopping_) {
+            logf("could not move the tunnel to TCP: %s", err.c_str());
+            tcpBad_ = true;
+          }
+        }
       } else if (known) {
         logf("the TCP connection to the exit node ended: %s", known->reason().c_str());
         known.reset();
@@ -428,9 +508,12 @@ void Client::serve(std::shared_ptr<Connection> c) {
       }
     }
     if (next) {
-      logf("UDP works again: the tunnel is back on it");
-      retire(std::move(c));
+      logf(tcp ? "UDP works again: the tunnel is back on it"
+               : "the line drops UDP too often: the tunnel moves to TCP while both work");
+      retire(std::move(c), tcp);
       c = std::move(next);
+      std::lock_guard lk(mu_);
+      overTcp_ = !tcp;
       continue;
     }
 
@@ -446,6 +529,12 @@ void Client::serve(std::shared_ptr<Connection> c) {
       spare = spare_;
     }
     logf("tunnel down: %s", why.c_str());
+    if (tcp) {
+      auto link = spare->get();
+      // (While a tunnel runs over it, something arrives every 2 s or so.)
+      if (link && link->heardMs() + kSilentMs <= ended) link->close("nothing arrives any more");
+      if (!spare->get() && ended - spare->since < kGoodTcpMs) tcpBad_ = true;
+    }
     // (After a change of setting a tunnel over UDP starts over the usual way.)
     if (stopping_ || (redo_ && !tcp) || !spare->get()) return;
     redo_ = urgent_ = false;
@@ -454,19 +543,16 @@ void Client::serve(std::shared_ptr<Connection> c) {
       if (!stopping_) logf("could not move the tunnel to TCP: %s", err.c_str());
       return;
     }
-    if (!tcp) {
-      if (ended - began >= kMaxUdpRestMs) udpRestMs_ = 0; // it had worked for long
-      restUdp();
-    }
+    if (!tcp) udpDropped();
     std::lock_guard lk(mu_);
     overTcp_ = true;
   }
 }
 
-// Closes a tunnel over TCP that a new one over UDP has replaced, once nothing
-// has moved in it for a minute, or after half an hour: what runs in it may finish.
-void Client::retire(std::shared_ptr<Connection> c) {
-  retiring_ = c;
+// Closes a tunnel that a new one the other way has replaced, once nothing has
+// moved in it for a minute, or after half an hour: what runs in it may finish.
+void Client::retire(std::shared_ptr<Connection> c, bool tcp) {
+  if (tcp) retiring_ = c;
   std::thread([self = shared_from_this(), c = std::move(c)] {
     uint64_t began = msNow(), moved = began, seen = 0;
     while (!self->stopping_ && !c->waitClosed(500) && msNow() - moved < 60000 && msNow() - began < 30 * 60000) {
@@ -490,6 +576,7 @@ void Client::Spare::finish(std::shared_ptr<TcpLink> l) {
   {
     std::lock_guard lk(mu);
     link = std::move(l);
+    since = msNow();
     done = true;
   }
   cv.notify_all();
@@ -660,7 +747,7 @@ std::shared_ptr<Connection> Client::connectOnce(Try how, std::string& err) {
     tcp = c != nullptr;
     if (udp && c) {
       logf("UDP does not work right now (%s); using TCP", err.c_str());
-      restUdp();
+      udpDropped();
     } else if (!udp) {
       err = e;
       if (!c) udpRestUntil_ = 0; // without TCP there is no point in doing without UDP
@@ -737,7 +824,8 @@ std::shared_ptr<Connection> Client::connectUdp(Prober& p, const json& answer, co
 }
 
 // Starts a tunnel over the spare TCP connection, if that opens within waitMs.
-std::shared_ptr<Connection> Client::connectTcp(Spare& spare, int waitMs, std::string& err) {
+// udpWorks: the one over UDP goes on, so the exit node must not drop it.
+std::shared_ptr<Connection> Client::connectTcp(Spare& spare, int waitMs, std::string& err, bool udpWorks) {
   for (uint64_t began = msNow(); !spare.wait(100) && msNow() - began < (uint64_t)waitMs && !stopping_ && !redo_;) {
   }
   auto link = spare.get();
@@ -750,6 +838,7 @@ std::shared_ptr<Connection> Client::connectTcp(Spare& spare, int waitMs, std::st
   link->carry(local);
   std::shared_ptr<Connection> c;
   Cc cc = cc_;
+  if (udpWorks) udpSid_.clear();
   if (link->request(json({{"cc", ccName(cc)}, {"old", udpSid_}}).dump(), 6000, err))
     c = Connection::connect(local, link->local(), spare.fp, cc, 10000, err);
   if (c && sayHello(*c, spare.token, err)) return c;
@@ -862,6 +951,7 @@ json Client::state() {
     double probe = meter_.rttMs();
     j["remote"] = remoteLocked();
     j["tcp"] = overTcp_;
+    j["prefers_tcp"] = prefersTcp();
     j["spare"] = spare_ && spare_->get() != nullptr; // the TCP connection is there
     j["since"] = upSince_;
     j["rtt_ms"] = probe >= 0 ? probe : s.Rtt / 1000.0;

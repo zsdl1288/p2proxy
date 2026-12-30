@@ -21,9 +21,10 @@ namespace p2px {
 // The tunnel is encrypted and authenticated as ever; this only moves packets.
 //
 // QUIC inside TCP is slower than QUIC on its own when packets get lost, since
-// a lost piece holds up all that follow. So this is a way through until UDP
-// works again, not the main road. Until it is needed the connection is idle,
-// apart from a tiny message every 10 seconds that shows it still works.
+// a lost piece holds up all that follow. So the tunnel starts over UDP, and
+// only a line that keeps dropping that makes this the main road (see kOftenMs
+// in client.cpp). Until it is needed the connection is idle, apart from a tiny
+// message every 10 seconds that shows it still works.
 class TcpLink {
 public:
   // Right after the TCP connection is made, each end shows that it knows the

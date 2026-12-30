@@ -52,6 +52,7 @@ private:
     std::mutex mu;
     std::condition_variable cv;
     bool done = false;             // open, or given up
+    std::atomic<uint64_t> since{0}; // when that was
     std::shared_ptr<TcpLink> link; // once open
     std::thread th;                // opens it
     ~Spare();
@@ -68,13 +69,17 @@ private:
   std::shared_ptr<Connection> connectOnce(Try how, std::string& err);
   std::shared_ptr<Connection> connectUdp(Prober& p, const json& answer, const Bytes& sid, const std::string& token,
                                          Spare& spare, uint64_t holdMs, std::string& err);
-  std::shared_ptr<Connection> connectTcp(Spare& spare, int waitMs, std::string& err);
+  std::shared_ptr<Connection> connectTcp(Spare& spare, int waitMs, std::string& err, bool udpWorks = false);
   bool sayHello(Connection& c, const std::string& token, std::string& err);
-  void retire(std::shared_ptr<Connection> c);
+  void retire(std::shared_ptr<Connection> c, bool tcp);
   void openSpare();
   void openLink(Spare& sp, TcpProber& tp, const std::vector<std::string>& peers, const Bytes& sid);
   bool udpRests();
   void restUdp();
+  void udpDropped();
+  bool prefersTcp() const;
+  void preferTcp(bool on);
+  void loadLine();
   void fetchNodeInfo();
   void statsLoop();
   void onSignal(const json& m);
@@ -99,12 +104,16 @@ private:
   bool lineCut_ = false;                // the last attempt opened a path, and the line cut it off at once
   uint64_t cutMs_ = 0;                  // when the line cut the last tunnel over UDP; 0: unknown
   uint64_t udpRestMs_ = 0;              // how long we do without UDP after the line dropped the tunnel,
-  uint64_t udpRestUntil_ = 0;           // until when (msNow() time),
-  uint32_t udpRestNet_ = 0;             // and our address on the network it is about
+  uint64_t udpRestUntil_ = 0;           // and until when (msNow() time)
+  uint64_t droppedMs_ = 0;              // when the line last dropped UDP; 0: not that we know
+  uint32_t lineNet_ = 0;                // the network all this is about
+  bool tcpBad_ = false;                 // TCP failed since then: back to it only when the line drops UDP again
   std::string udpSid_;                  // of the last tunnel over UDP
   std::weak_ptr<Connection> retiring_;  // see retire
   uint64_t spareAt_ = 0;                // when to open a new spare connection if there is none,
   int spareTries_ = 0;                  // and how often we have tried
+  std::atomic<int64_t> tcpUntil_{0}; // the line keeps dropping UDP: prefer TCP until then (Unix time)
+  std::atomic<Connection*> slow_{nullptr}; // the tunnel whose answers have mostly been late for minutes (see statsLoop)
   std::atomic<Cc> cc_{Cc::Bbr};
   LinkMeter meter_;                 // loss of what we send, and probe round trips
   std::atomic<double> peerLoss_{-1}; // loss of what the exit node sends us, as it reports
